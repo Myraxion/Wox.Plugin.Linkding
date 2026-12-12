@@ -12,12 +12,6 @@
 #   "Features": [
 #     {
 #       "Name": "querySelection"
-#     },
-#     {
-#       "Name": "debounce",
-#       "Params": {
-#         "IntervalMs": 200
-#       }
 #     }
 #   ],
 #   "I18n": {
@@ -31,7 +25,7 @@
 #       "setting_api_token_tooltip": "REST API Authorization Token from your Linkding Settings",
 #       "setting_api_token_required": "Please configure your Linkding API token",
 #       "setting_max_results_label": "Max Results",
-#       "setting_max_results_tooltip": "Maximum number of search results to display (default: 10)",
+#       "setting_max_results_tooltip": "Maximum number of search results to display (default: 20)",
 #       "prompt_empty_search": "Type to search bookmarks, or paste a URL to save...",
 #       "action_open_url": "Open in Browser",
 #       "action_copy_url": "Copy URL",
@@ -79,7 +73,7 @@
 #       "setting_api_token_tooltip": "从 Linkding 设置页面获取的 REST API 认证令牌",
 #       "setting_api_token_required": "请配置 Linkding API 令牌",
 #       "setting_max_results_label": "最大显示数量",
-#       "setting_max_results_tooltip": "搜索结果最大显示条数（默认：10）",
+#       "setting_max_results_tooltip": "搜索结果最大显示条数（默认：20）",
 #       "prompt_empty_search": "输入关键字搜索书签，或粘贴 URL 保存...",
 #       "action_open_url": "在浏览器中打开",
 #       "action_copy_url": "复制链接",
@@ -156,7 +150,7 @@
 #       "Value": {
 #         "Key": "max_results",
 #         "Label": "i18n:setting_max_results_label",
-#         "DefaultValue": "10",
+#         "DefaultValue": "20",
 #         "Tooltip": "i18n:setting_max_results_tooltip",
 #         "Validators": [
 #           {
@@ -205,12 +199,15 @@ Wox Linkding Plugin
 Single-file Python SDK plugin integrating Wox launcher with Linkding.
 """
 
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 import asyncio
 import base64
+import gzip
 import http.client
 import json
 import re
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -362,19 +359,298 @@ class _QueryPublication:
                     return False
                 if await self._api.update_result(self._ctx, update):
                     return True
-                await asyncio.sleep(0.1)
+                await asyncio.sleep(0.02)
         except Exception:
             # A closed launcher or disconnected host must not break future queries.
             return False
         return False
 
 
-class LinkdingPlugin(Plugin):
+class _IndexedBookmark:
+    """Compact, slots-only bookmark record for low-memory, sub-ms in-memory search."""
+
+    __slots__ = (
+        "bm_id",
+        "url",
+        "title",
+        "favicon_url",
+        "tag_names",
+        "date_added",
+        "date_modified",
+        "title_lower",
+        "url_lower",
+        "extra_lower",
+    )
+
+    def __init__(self, bookmark: Dict[str, Any]) -> None:
+        self.bm_id: Any = bookmark.get("id")
+        self.url: str = bookmark.get("url") or ""
+        self.title: str = bookmark.get("title") or bookmark.get("website_title") or ""
+        self.favicon_url: str = bookmark.get("favicon_url") or ""
+        raw_tags = bookmark.get("tag_names") or []
+        self.tag_names: tuple[str, ...] = tuple(sys.intern(t) for t in raw_tags if isinstance(t, str) and t)
+        self.date_added: str = bookmark.get("date_added") or ""
+        self.date_modified: str = bookmark.get("date_modified") or ""
+        self.title_lower: str = self.title.lower()
+        self.url_lower: str = self.url.lower()
+        desc = bookmark.get("description") or bookmark.get("website_description") or ""
+        notes = bookmark.get("notes") or ""
+        parts = [p for p in (desc.lower(), notes.lower(), " ".join(t.lower() for t in self.tag_names)) if p]
+        self.extra_lower: str = "\n".join(parts)
+
+    def matches_term(self, term: str) -> bool:
+        return term in self.title_lower or term in self.url_lower or term in self.extra_lower
+
+    def to_dict(self) -> Dict[str, Any]:
+        data: Dict[str, Any] = {
+            "url": self.url,
+            "title": self.title,
+            "tag_names": list(self.tag_names),
+        }
+        if self.bm_id is not None:
+            data["id"] = self.bm_id
+        if self.favicon_url:
+            data["favicon_url"] = self.favicon_url
+        return data
+
+
+class _BookmarkIndex:
+    """In-memory bookmark & tag index synced from Linkding in the background."""
+
     def __init__(self) -> None:
+        self._by_key: Dict[Any, _IndexedBookmark] = {}
+        self._entries: List[_IndexedBookmark] = []
+        self._tag_to_indices: Dict[str, List[int]] = {}
+        self._all_tags: List[str] = []
+        self._by_url: Dict[str, _IndexedBookmark] = {}
+        self.ready: bool = False
+        self.last_sync_time: float = 0.0
+        self.last_full_sync_time: float = 0.0
+        self.last_modified_iso: str = ""
+
+    def clear(self) -> None:
+        self._by_key.clear()
+        self._entries.clear()
+        self._tag_to_indices.clear()
+        self._all_tags.clear()
+        self._by_url.clear()
+        self.ready = False
+        self.last_sync_time = 0.0
+        self.last_full_sync_time = 0.0
+        self.last_modified_iso = ""
+
+    def is_stale(self, now: float, ttl: float) -> bool:
+        return not self.ready or (now - self.last_sync_time) >= ttl
+
+    def needs_full_sync(self, now: float, full_ttl: float) -> bool:
+        return not self.ready or not self.last_modified_iso or (now - self.last_full_sync_time) >= full_ttl
+
+    @staticmethod
+    def _bookmark_key(bm: Dict[str, Any]) -> Any:
+        bm_id = bm.get("id")
+        return ("id", bm_id) if bm_id is not None else ("url", bm.get("url", ""))
+
+    @classmethod
+    def build_state(
+        cls, entries_by_key: Dict[Any, _IndexedBookmark],
+    ) -> tuple[List[_IndexedBookmark], Dict[str, List[int]], List[str], Dict[str, _IndexedBookmark], str]:
+        entries = sorted(
+            entries_by_key.values(),
+            key=lambda e: (e.date_added, e.bm_id or 0),
+            reverse=True,
+        )
+        tag_to_indices: Dict[str, List[int]] = {}
+        tag_display: Dict[str, str] = {}
+        by_url: Dict[str, _IndexedBookmark] = {}
+        max_modified = ""
+
+        for idx, entry in enumerate(entries):
+            if entry.url:
+                by_url[entry.url] = entry
+                stripped = entry.url.rstrip("/")
+                if stripped and stripped not in by_url:
+                    by_url[stripped] = entry
+            modified = entry.date_modified or entry.date_added
+            if modified > max_modified:
+                max_modified = modified
+            for tag in entry.tag_names:
+                t_lower = tag.lower()
+                if t_lower not in tag_to_indices:
+                    tag_to_indices[t_lower] = [idx]
+                    tag_display[t_lower] = tag
+                else:
+                    tag_to_indices[t_lower].append(idx)
+
+        all_tags = sorted(tag_display.values(), key=lambda t: (-len(tag_to_indices[t.lower()]), t.lower()))
+        return entries, tag_to_indices, all_tags, by_url, max_modified
+
+    def commit_state(
+        self,
+        entries_by_key: Dict[Any, _IndexedBookmark],
+        entries: List[_IndexedBookmark],
+        tag_to_indices: Dict[str, List[int]],
+        all_tags: List[str],
+        by_url: Dict[str, _IndexedBookmark],
+        max_modified: str,
+        *,
+        now: float,
+        is_full: bool,
+    ) -> None:
+        self._by_key = entries_by_key
+        self._entries = entries
+        self._tag_to_indices = tag_to_indices
+        self._all_tags = all_tags
+        self._by_url = by_url
+        self.ready = True
+        self.last_sync_time = now
+        if is_full:
+            self.last_full_sync_time = now
+        self.last_modified_iso = max_modified or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def snapshot_by_key(self) -> Dict[Any, _IndexedBookmark]:
+        return dict(self._by_key)
+
+    def upsert_local(self, bookmark: Dict[str, Any]) -> None:
+        updated = dict(self._by_key)
+        updated[self._bookmark_key(bookmark)] = _IndexedBookmark(bookmark)
+        entries, tag_to_indices, all_tags, by_url, max_modified = self.build_state(updated)
+        self.commit_state(
+            updated, entries, tag_to_indices, all_tags, by_url, max_modified,
+            now=self.last_sync_time or time.time(), is_full=False,
+        )
+
+    @staticmethod
+    def _parse_query(query: str) -> tuple[List[str], List[str]]:
+        required_tags: List[str] = []
+        text_terms: List[str] = []
+        for tok in query.strip().split():
+            if tok.startswith("#") and len(tok) > 1:
+                required_tags.append(tok[1:].lower())
+            else:
+                text_terms.append(tok.lower())
+        return required_tags, text_terms
+
+    def _candidate_indices(self, required_tags: List[str]) -> Optional[List[int]]:
+        if not required_tags:
+            return None
+        posting_lists: List[List[int]] = []
+        for tag in required_tags:
+            indices = self._tag_to_indices.get(tag)
+            if not indices:
+                return []
+            posting_lists.append(indices)
+        if len(posting_lists) == 1:
+            return posting_lists[0]
+        posting_lists.sort(key=len)
+        common = set(posting_lists[0])
+        for plist in posting_lists[1:]:
+            common.intersection_update(plist)
+            if not common:
+                return []
+        return [idx for idx in posting_lists[0] if idx in common]
+
+    def search(self, query: str, limit: int) -> Dict[str, Any]:
+        required_tags, text_terms = self._parse_query(query)
+        candidate_indices = self._candidate_indices(required_tags)
+        entries = self._entries
+
+        if not text_terms:
+            if candidate_indices is None:
+                return {
+                    "count": len(entries),
+                    "results": [e.to_dict() for e in entries[:limit]],
+                }
+            return {
+                "count": len(candidate_indices),
+                "results": [entries[i].to_dict() for i in candidate_indices[:limit]],
+            }
+
+        candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
+        b0: List[_IndexedBookmark] = []
+        b1: List[_IndexedBookmark] = []
+        b2: List[_IndexedBookmark] = []
+        total = 0
+
+        if len(text_terms) == 1:
+            t0 = text_terms[0]
+            for entry in candidates:
+                if t0 in entry.title_lower:
+                    total += 1
+                    if len(b0) < limit:
+                        b0.append(entry)
+                elif t0 in entry.url_lower:
+                    total += 1
+                    if len(b1) < limit:
+                        b1.append(entry)
+                elif t0 in entry.extra_lower:
+                    total += 1
+                    if len(b2) < limit:
+                        b2.append(entry)
+        else:
+            for entry in candidates:
+                if not all(entry.matches_term(term) for term in text_terms):
+                    continue
+                total += 1
+                title_l = entry.title_lower
+                if all(term in title_l for term in text_terms):
+                    if len(b0) < limit:
+                        b0.append(entry)
+                elif any(term in title_l or term in entry.url_lower for term in text_terms):
+                    if len(b1) < limit:
+                        b1.append(entry)
+                elif len(b2) < limit:
+                    b2.append(entry)
+
+        return {"count": total, "results": [e.to_dict() for e in (b0 + b1 + b2)[:limit]]}
+
+    def cooccurring_tags(self, prefix_query: str) -> Dict[str, int]:
+        required_tags, text_terms = self._parse_query(prefix_query)
+        candidate_indices = self._candidate_indices(required_tags)
+        entries = self._entries
+        candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
+
+        tag_counts: Dict[str, int] = {}
+        if not text_terms:
+            for entry in candidates:
+                for tag in entry.tag_names:
+                    tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        elif len(text_terms) == 1:
+            t0 = text_terms[0]
+            for entry in candidates:
+                if t0 in entry.title_lower or t0 in entry.url_lower or t0 in entry.extra_lower:
+                    for tag in entry.tag_names:
+                        tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        else:
+            for entry in candidates:
+                if all(entry.matches_term(term) for term in text_terms):
+                    for tag in entry.tag_names:
+                        tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        return tag_counts
+
+    def get_tags(self) -> List[str]:
+        return list(self._all_tags)
+
+    def find_by_url(self, url: str) -> Optional[Dict[str, Any]]:
+        hit = self._by_url.get(url)
+        if hit is None:
+            stripped = url.rstrip("/")
+            hit = self._by_url.get(stripped) or self._by_url.get(stripped + "/")
+        return hit.to_dict() if hit is not None else None
+
+
+class LinkdingPlugin(Plugin):
+    def __init__(self, *, auto_sync: bool = True) -> None:
         self.api: Optional[PublicAPI] = None
         self.linkding_url: str = ""
         self.api_token: str = ""
-        self.max_results: int = 10
+        self.max_results: int = 20
+        self._auto_sync: bool = auto_sync
+        self._index: _BookmarkIndex = _BookmarkIndex()
+        self._index_version: int = 0
+        self._sync_task: Optional[asyncio.Task[bool]] = None
+        self.INDEX_PAGE_SIZE: int = 500
+        self.INDEX_SYNC_TTL: float = 300.0
+        self.INDEX_FULL_SYNC_TTL: float = 1800.0
         self._tag_cache: Optional[List[str]] = None
         self._tag_cache_time: float = 0.0
         self._tag_cache_version = 0
@@ -400,6 +676,7 @@ class LinkdingPlugin(Plugin):
         headers = {
             "Authorization": f"Token {self.api_token}",
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
             "User-Agent": USER_AGENT,
         }
         if content_type:
@@ -421,7 +698,10 @@ class LinkdingPlugin(Plugin):
         self.api_token = raw_token.strip() if raw_token else ""
 
         raw_max = await self.api.get_setting(ctx, "max_results")
-        self.max_results = int(raw_max) if raw_max and raw_max.strip().isdigit() else 10
+        self.max_results = int(raw_max) if raw_max and raw_max.strip().isdigit() else 20
+
+        if self._auto_sync and self.linkding_url and self.api_token:
+            self._schedule_sync()
 
     async def _on_leave_plugin_query(self, ctx: Context) -> None:
         self._end_query()
@@ -454,11 +734,84 @@ class LinkdingPlugin(Plugin):
             self._tag_cache = None
             self._tag_cache_time = 0.0
 
+    def _invalidate_index(self) -> None:
+        self._index_version += 1
+        if self._sync_task and not self._sync_task.done():
+            self._sync_task.cancel()
+        self._sync_task = None
+        self._index.clear()
+
+    def _schedule_sync(self, *, force_full: bool = False) -> Optional[asyncio.Task[bool]]:
+        if not self.linkding_url or not self.api_token:
+            return None
+        if self._sync_task and not self._sync_task.done():
+            if not force_full:
+                return self._sync_task
+            self._sync_task.cancel()
+        task = asyncio.create_task(self.sync_index(force_full=force_full))
+        self._sync_task = task
+        return task
+
+    def _ensure_index_fresh(self) -> None:
+        if not self._auto_sync or not self.linkding_url or not self.api_token:
+            return
+        if self._index.is_stale(time.time(), self.INDEX_SYNC_TTL):
+            self._schedule_sync()
+
+    async def sync_index(self, *, force_full: bool = False) -> bool:
+        if not self.linkding_url or not self.api_token:
+            return False
+        version = self._index_version
+        now = time.time()
+        is_full = force_full or self._index.needs_full_sync(now, self.INDEX_FULL_SYNC_TTL)
+
+        if is_full:
+            start_url = f"{self.linkding_url}/api/bookmarks/?limit={self.INDEX_PAGE_SIZE}&offset=0"
+            base_by_key: Dict[Any, _IndexedBookmark] = {}
+        else:
+            since = urllib.parse.quote(self._index.last_modified_iso, safe="")
+            start_url = f"{self.linkding_url}/api/bookmarks/?modified_since={since}&limit={self.INDEX_PAGE_SIZE}"
+            base_by_key = self._index.snapshot_by_key()
+
+        try:
+            state = await asyncio.to_thread(self._sync_index_worker, start_url, base_by_key)
+        except Exception:
+            return False
+
+        if version != self._index_version:
+            return False
+
+        entries_by_key, entries, tag_to_indices, all_tags, by_url, max_modified = state
+        self._index.commit_state(
+            entries_by_key, entries, tag_to_indices, all_tags, by_url, max_modified,
+            now=time.time(), is_full=is_full,
+        )
+        return True
+
+    def _sync_index_worker(
+        self, start_url: str, base_by_key: Dict[Any, _IndexedBookmark],
+    ) -> tuple[Dict[Any, _IndexedBookmark], List[_IndexedBookmark], Dict[str, List[int]], List[str], Dict[str, _IndexedBookmark], str]:
+        next_url: Optional[str] = start_url
+        seen_urls: set[str] = set()
+        while next_url and next_url not in seen_urls:
+            seen_urls.add(next_url)
+            req = self._create_request(next_url)
+            resp_data = self._fetch_json_http(req)
+            results = resp_data.get("results", [])
+            for bm in results:
+                if isinstance(bm, dict):
+                    base_by_key[_BookmarkIndex._bookmark_key(bm)] = _IndexedBookmark(bm)
+            raw_next = resp_data.get("next")
+            next_url = raw_next if isinstance(raw_next, str) and raw_next else None
+        entries, tag_to_indices, all_tags, by_url, max_modified = _BookmarkIndex.build_state(base_by_key)
+        return base_by_key, entries, tag_to_indices, all_tags, by_url, max_modified
+
     async def _on_setting_changed(self, ctx: Context, key: str, value: str) -> None:
         if key in ("linkding_url", "api_token", "max_results"):
             self._end_query()
             self._invalidate_data_caches(include_tags=key != "max_results")
         if key in ("linkding_url", "api_token"):
+            self._invalidate_index()
             self._favicon_cache.clear()
             for task in self._favicon_downloads.values():
                 task.cancel()
@@ -468,7 +821,9 @@ class LinkdingPlugin(Plugin):
         elif key == "api_token":
             self.api_token = value.strip() if value else ""
         elif key == "max_results":
-            self.max_results = int(value) if value and value.strip().isdigit() else 10
+            self.max_results = int(value) if value and value.strip().isdigit() else 20
+        if key in ("linkding_url", "api_token") and self._auto_sync and self.linkding_url and self.api_token:
+            self._schedule_sync(force_full=True)
 
     async def query(self, ctx: Context, query: Query) -> QueryResponse:
         self._end_query()
@@ -497,6 +852,7 @@ class LinkdingPlugin(Plugin):
             if preview_data:
                 icons.extend(item.icon for item in preview_data.items if item.icon)
             pending: List[tuple[WoxImage, str]] = []
+            preview_changed = False
             for icon in icons:
                 if icon.image_type != WoxImageType.URL:
                     continue
@@ -506,9 +862,11 @@ class LinkdingPlugin(Plugin):
                 replacement = cached[1] if fresh and cached else None
                 replacement = replacement or WoxImage.new_svg(LINKDING_ICON_SVG)
                 icon.image_type, icon.image_data = replacement.image_type, replacement.image_data
+                if icon is not result.icon:
+                    preview_changed = True
                 if not fresh:
                     pending.append((icon, url))
-            if preview_data:
+            if preview_data and preview_changed:
                 result.preview.preview_data = preview_data.to_json()
             if pending and publication.active:
                 task = asyncio.create_task(
@@ -813,6 +1171,10 @@ class LinkdingPlugin(Plugin):
 
     async def _load_bookmarks(self, search_text: str, limit: int) -> Dict[str, Any]:
         search_text = search_text.strip()
+        self._ensure_index_fresh()
+        if self._index.ready:
+            return self._index.search(search_text, limit)
+
         cache_key = (search_text, limit)
         cached = self._bookmark_cache.get(cache_key)
         if cached is not None and time.time() - cached[0] < self.BOOKMARK_CACHE_TTL:
@@ -829,6 +1191,9 @@ class LinkdingPlugin(Plugin):
     def _fetch_json_http(self, req: urllib.request.Request) -> Dict[str, Any]:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = resp.read()
+            headers = getattr(resp, "headers", None)
+            if headers and headers.get("Content-Encoding") == "gzip":
+                data = gzip.decompress(data)
             return json.loads(data.decode("utf-8"))
 
     def _error_result(self, error: Exception, generic_title: str) -> Result:
@@ -934,19 +1299,23 @@ class LinkdingPlugin(Plugin):
         if not url:
             return QueryResponse(results=[], layout=layout)
 
-        encoded_url = urllib.parse.quote(url, safe="")
-        req_url = f"{self.linkding_url}/api/bookmarks/check/?url={encoded_url}"
-        req = self._create_request(req_url)
+        self._ensure_index_fresh()
+        if self._index.ready:
+            existing_bookmark = self._index.find_by_url(url)
+        else:
+            encoded_url = urllib.parse.quote(url, safe="")
+            req_url = f"{self.linkding_url}/api/bookmarks/check/?url={encoded_url}"
+            req = self._create_request(req_url)
 
-        try:
-            check_data = await asyncio.to_thread(self._fetch_json_http, req)
-        except Exception as e:
-            return QueryResponse(
-                results=[self._error_result(e, "i18n:error_check_bookmark")],
-                layout=layout,
-            )
+            try:
+                check_data = await asyncio.to_thread(self._fetch_json_http, req)
+            except Exception as e:
+                return QueryResponse(
+                    results=[self._error_result(e, "i18n:error_check_bookmark")],
+                    layout=layout,
+                )
 
-        existing_bookmark = check_data.get("bookmark")
+            existing_bookmark = check_data.get("bookmark")
         if existing_bookmark:
             web_search_url = f"{self.linkding_url}/bookmarks?q={urllib.parse.quote(url)}"
             result = self._bookmark_result({**existing_bookmark, "url": url}, web_search_url)
@@ -989,8 +1358,15 @@ class LinkdingPlugin(Plugin):
                 content_type="application/json",
             )
             try:
-                await asyncio.to_thread(self._fetch_json_http, req)
+                created = await asyncio.to_thread(self._fetch_json_http, req)
                 self._invalidate_data_caches()
+                if self._index.ready and isinstance(created, dict):
+                    merged = {
+                        **created,
+                        "url": created.get("url") or target_url,
+                        "tag_names": created.get("tag_names") if created.get("tag_names") is not None else list(tags),
+                    }
+                    self._index.upsert_local(merged)
                 if self.api:
                     msg = await self.api.get_translation(ctx, "notify_bookmark_created")
                     await self.api.notify(ctx, f"{msg}: {target_url}")
@@ -1002,6 +1378,10 @@ class LinkdingPlugin(Plugin):
         return _action
 
     async def _get_tags(self, ctx: Context) -> List[str]:
+        self._ensure_index_fresh()
+        if self._index.ready:
+            return self._index.get_tags()
+
         now = time.time()
         if self._tag_cache is not None and (now - self._tag_cache_time) < self.TAG_CACHE_TTL:
             return self._tag_cache
@@ -1021,6 +1401,10 @@ class LinkdingPlugin(Plugin):
         prefix_query = raw_prefix.strip()
         if not prefix_query:
             return {}
+
+        self._ensure_index_fresh()
+        if self._index.ready:
+            return self._index.cooccurring_tags(prefix_query)
 
         resp_data = await self._load_bookmarks(prefix_query, 100)
         bookmarks = resp_data.get("results", [])

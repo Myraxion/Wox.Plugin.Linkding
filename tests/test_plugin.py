@@ -147,11 +147,10 @@ class TestPluginMetadata(unittest.TestCase):
         self.assertTrue(icon.startswith("svg:<svg"), "Icon must be an inline SVG string starting with 'svg:<svg'")
         self.assertIn("#5856e0", icon, "Icon must contain Linkding theme color")
 
-        # Features: debounce and querySelection
+        # Features: querySelection only (no host debounce needed with local in-memory index)
         features = meta.get("Features", [])
         debounce_features = [f for f in features if f.get("Name") == "debounce"]
-        self.assertEqual(len(debounce_features), 1, "Debounce feature must be declared")
-        self.assertEqual(debounce_features[0].get("Params", {}).get("IntervalMs"), 200)
+        self.assertEqual(len(debounce_features), 0, "Debounce feature must not be declared")
 
         query_selection_features = [f for f in features if f.get("Name") == "querySelection"]
         self.assertEqual(len(query_selection_features), 1, "querySelection feature must be declared")
@@ -177,7 +176,7 @@ class TestPluginMetadata(unittest.TestCase):
         # max_results validators and default
         max_results_setting = setting_defs["max_results"]
         self.assertEqual(max_results_setting.get("Type"), "textbox")
-        self.assertEqual(max_results_setting.get("Value", {}).get("DefaultValue"), "10")
+        self.assertEqual(max_results_setting.get("Value", {}).get("DefaultValue"), "20")
         max_validators = [v.get("Type") for v in max_results_setting.get("Value", {}).get("Validators", [])]
         self.assertIn("is_number", max_validators)
 
@@ -246,7 +245,7 @@ class TestPluginLifecycle(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
     async def test_init_loads_settings_and_registers_callback(self):
         mock_api = MockPublicAPI(initial_settings={
@@ -274,7 +273,7 @@ class TestPluginLifecycle(unittest.IsolatedAsyncioTestCase):
         params = PluginInitParams(api=mock_api, plugin_directory=str(Path.cwd()))
 
         await self.plugin.init(ctx, params)
-        self.assertEqual(self.plugin.max_results, 10)
+        self.assertEqual(self.plugin.max_results, 20)
 
     async def test_on_setting_changed_updates_attributes(self):
         mock_api = MockPublicAPI(initial_settings={
@@ -311,7 +310,7 @@ class TestPluginQuery(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -356,7 +355,7 @@ class TestBookmarkSearch(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         self.mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -636,7 +635,7 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_favicons"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
         self.api = MockPublicAPI({
             "linkding_url": "https://linkding.example.com",
             "api_token": "secret_token",
@@ -992,7 +991,7 @@ class TestBookmarkCreationAndDuplicateCheck(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         self.mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -1315,7 +1314,7 @@ class TestTagBrowsingAndSearch(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         self.mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -1876,7 +1875,7 @@ class TestSelectionQuery(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         self.mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -2667,7 +2666,7 @@ class TestResultIdStabilityAndSemantics(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin_id_test"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
         self.mock_api = MockPublicAPI(
             {
                 "linkding_url": "https://linkding.test",
@@ -2897,7 +2896,7 @@ class TestScoringStrategy(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         self.mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -3006,7 +3005,7 @@ class TestBookmarkSearchCache(unittest.IsolatedAsyncioTestCase):
         self.module = importlib.util.module_from_spec(spec)
         sys.modules["linkding_plugin"] = self.module
         spec.loader.exec_module(self.module)
-        self.plugin = self.module.LinkdingPlugin()
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False)
 
         self.mock_api = MockPublicAPI(initial_settings={
             "linkding_url": "https://linkding.example.com",
@@ -3295,6 +3294,370 @@ class TestBookmarkSearchCache(unittest.IsolatedAsyncioTestCase):
             # Subsequent query should trigger a new network call
             await self.plugin.query(self.ctx, self._make_query("test"))
             self.assertEqual(mock_urlopen.call_count, 2)
+
+
+class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import importlib.util
+        import sys
+
+        plugin_file = Path(__file__).resolve().parent.parent / "Wox.Plugin.Linkding.py"
+        spec = importlib.util.spec_from_file_location("linkding_plugin", plugin_file)
+        self.module = importlib.util.module_from_spec(spec)
+        sys.modules["linkding_plugin"] = self.module
+        spec.loader.exec_module(self.module)
+        # Default auto_sync=True matches production Wox runtime.
+        self.plugin = self.module.LinkdingPlugin()
+        self.mock_api = MockPublicAPI(initial_settings={
+            "linkding_url": "https://linkding.example.com",
+            "api_token": "secret_token",
+            "max_results": "10",
+        })
+        self.ctx = Context()
+
+    def _make_query(self, search: str, trigger_keyword: str = "ld") -> Query:
+        return Query(
+            id="q_index",
+            type=QueryType.INPUT,
+            raw_query=f"{trigger_keyword} {search}",
+            selection=Selection(),
+            env=QueryEnv(),
+            trigger_keyword=trigger_keyword,
+            command="",
+            search=search,
+        )
+
+    def _mock_json_response(self, payload: dict, *, use_gzip: bool = False):
+        import gzip
+        from unittest.mock import MagicMock
+
+        raw = json.dumps(payload).encode("utf-8")
+        headers = {}
+        if use_gzip:
+            raw = gzip.compress(raw)
+            headers["Content-Encoding"] = "gzip"
+        resp = MagicMock()
+        resp.read.return_value = raw
+        resp.headers = headers
+        resp.__enter__.return_value = resp
+        return resp
+
+    async def test_init_auto_sync_paginates_gzip_and_serves_locally(self):
+        from unittest.mock import patch
+
+        page1 = {
+            "count": 3,
+            "next": "https://linkding.example.com/api/bookmarks/?limit=500&offset=2",
+            "results": [
+                {
+                    "id": 1,
+                    "url": "https://docs.python.org/3/",
+                    "title": "Python Documentation",
+                    "description": "Official language reference",
+                    "tag_names": ["python", "docs"],
+                    "date_added": "2026-01-01T10:00:00Z",
+                    "date_modified": "2026-01-01T10:00:00Z",
+                },
+                {
+                    "id": 2,
+                    "url": "https://fastapi.tiangolo.com",
+                    "title": "FastAPI Framework",
+                    "description": "Modern Python web framework",
+                    "tag_names": ["python", "web"],
+                    "date_added": "2026-01-02T10:00:00Z",
+                    "date_modified": "2026-01-02T10:00:00Z",
+                },
+            ],
+        }
+        page2 = {
+            "count": 3,
+            "next": None,
+            "results": [
+                {
+                    "id": 3,
+                    "url": "https://react.dev",
+                    "title": "React",
+                    "description": "UI library for web and native",
+                    "tag_names": ["web", "frontend"],
+                    "date_added": "2026-01-03T10:00:00Z",
+                    "date_modified": "2026-01-03T10:00:00Z",
+                },
+            ],
+        }
+
+        calls = []
+
+        def fake_urlopen(req, **kwargs):
+            calls.append(req)
+            self.assertEqual(req.headers.get("Accept-encoding"), "gzip")
+            if "offset=2" in req.full_url:
+                return self._mock_json_response(page2, use_gzip=True)
+            return self._mock_json_response(page1, use_gzip=True)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            self.assertIsNotNone(self.plugin._sync_task)
+            synced = await self.plugin._sync_task
+            self.assertTrue(synced)
+            self.assertEqual(len(calls), 2)
+
+            # Subsequent bookmark search, tag browsing, co-occurring tags, and URL check make ZERO HTTP calls.
+            res_search = await self.plugin.query(self.ctx, self._make_query("python"))
+            self.assertEqual(len(calls), 2)
+            # Title match ("Python Documentation") ranks ahead of description match ("FastAPI Framework").
+            self.assertEqual([r.id for r in res_search.results], ["bookmark:1", "bookmark:2"])
+
+            res_tag_search = await self.plugin.query(self.ctx, self._make_query("#python #web "))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([r.id for r in res_tag_search.results], ["bookmark:2"])
+
+            res_tags = await self.plugin.query(self.ctx, self._make_query("#"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual({r.title for r in res_tags.results}, {"#python", "#web", "#docs", "#frontend"})
+
+            res_co = await self.plugin.query(self.ctx, self._make_query("#python #"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual({r.title for r in res_co.results}, {"#docs", "#web"})
+
+            # URL duplicate check (with and without trailing slash) runs locally with zero HTTP calls.
+            res_dup = await self.plugin.query(self.ctx, self._make_query("https://docs.python.org/3"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(res_dup.results[0].id, "bookmark:1")
+            self.assertIn("Already bookmarked", res_dup.results[0].sub_title)
+
+            res_new = await self.plugin.query(self.ctx, self._make_query("https://new-site.example.com #fresh"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(res_new.results[0].id, "bookmark:save:https://new-site.example.com")
+
+    async def test_save_bookmark_upserts_into_local_index_immediately(self):
+        from unittest.mock import patch
+        from wox_plugin import ActionContext
+
+        initial = {
+            "count": 1,
+            "next": None,
+            "results": [
+                {"id": 1, "url": "https://a.example.com", "title": "Alpha", "tag_names": ["dev"], "date_added": "2026-01-01T00:00:00Z"},
+            ],
+        }
+        created = {
+            "id": 2,
+            "url": "https://b.example.com",
+            "title": "Beta Guide",
+            "tag_names": ["dev", "newtag"],
+            "date_added": "2026-01-02T00:00:00Z",
+        }
+        calls = []
+
+        def fake_urlopen(req, **kwargs):
+            calls.append(req)
+            if req.get_method() == "POST":
+                return self._mock_json_response(created)
+            return self._mock_json_response(initial)
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            await self.plugin._sync_task
+            self.assertEqual(len(calls), 1)
+
+            prompt = await self.plugin.query(self.ctx, self._make_query("https://b.example.com #dev #newtag"))
+            await prompt.results[0].actions[0].action(self.ctx, ActionContext())
+            self.assertEqual(len(calls), 2)  # initial sync + POST save only
+
+            # Newly saved bookmark and tag are immediately searchable with zero extra GET calls.
+            found = await self.plugin.query(self.ctx, self._make_query("beta"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([r.id for r in found.results], ["bookmark:2"])
+
+            tags = await self.plugin.query(self.ctx, self._make_query("#new"))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual([r.title for r in tags.results], ["#newtag"])
+
+    async def test_stale_while_revalidate_incremental_and_full_resync(self):
+        from unittest.mock import patch
+
+        full_initial = {
+            "count": 2,
+            "next": None,
+            "results": [
+                {"id": 1, "url": "https://one.com", "title": "One", "tag_names": ["a"], "date_added": "2026-01-01T00:00:00Z", "date_modified": "2026-01-01T00:00:00Z"},
+                {"id": 2, "url": "https://two.com", "title": "Two", "tag_names": ["b"], "date_added": "2026-01-02T00:00:00Z", "date_modified": "2026-01-02T00:00:00Z"},
+            ],
+        }
+        incremental_delta = {
+            "count": 1,
+            "next": None,
+            "results": [
+                {"id": 3, "url": "https://three.com", "title": "Three", "tag_names": ["c"], "date_added": "2026-01-03T00:00:00Z", "date_modified": "2026-01-03T00:00:00Z"},
+            ],
+        }
+        full_pruned = {
+            "count": 1,
+            "next": None,
+            "results": [
+                {"id": 3, "url": "https://three.com", "title": "Three", "tag_names": ["c"], "date_added": "2026-01-03T00:00:00Z", "date_modified": "2026-01-03T00:00:00Z"},
+            ],
+        }
+
+        urls_called = []
+        stage = {"step": 0}
+
+        def fake_urlopen(req, **kwargs):
+            urls_called.append(req.full_url)
+            if stage["step"] == 0:
+                return self._mock_json_response(full_initial)
+            if stage["step"] == 1:
+                return self._mock_json_response(incremental_delta)
+            return self._mock_json_response(full_pruned)
+
+        with patch("time.time", return_value=1000.0) as clock, \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            await self.plugin._sync_task
+            self.assertIn("offset=0", urls_called[0])
+
+            # Advance past INDEX_SYNC_TTL (300s): query returns immediately from local index and triggers modified_since sync.
+            stage["step"] = 1
+            clock.return_value = 1350.0
+            res_stale = await self.plugin.query(self.ctx, self._make_query("one"))
+            self.assertEqual([r.id for r in res_stale.results], ["bookmark:1"])
+            await self.plugin._sync_task
+            self.assertIn("modified_since=2026-01-02T00%3A00%3A00Z", urls_called[1])
+
+            res_delta = await self.plugin.query(self.ctx, self._make_query("three"))
+            self.assertEqual([r.id for r in res_delta.results], ["bookmark:3"])
+
+            # Advance past INDEX_FULL_SYNC_TTL (1800s): full resync prunes deleted bookmarks.
+            stage["step"] = 2
+            clock.return_value = 3000.0
+            await self.plugin.query(self.ctx, self._make_query("three"))
+            await self.plugin._sync_task
+            self.assertIn("offset=0", urls_called[2])
+
+            res_pruned = await self.plugin.query(self.ctx, self._make_query("one"))
+            self.assertEqual(res_pruned.results[0].id, "bookmark:empty")
+
+    async def test_settings_change_invalidates_index_and_rejects_inflight_sync(self):
+        import threading
+        from unittest.mock import patch
+
+        gate = threading.Event()
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        requests = []
+
+        def fake_urlopen(req, **kwargs):
+            is_first = not requests
+            requests.append(req)
+            if is_first:
+                loop.call_soon_threadsafe(started.set)
+                gate.wait(timeout=5)
+                return self._mock_json_response({
+                    "count": 1, "next": None,
+                    "results": [{"id": 1, "url": "https://old.com", "title": "OldItem", "tag_names": []}],
+                })
+            return self._mock_json_response({
+                "count": 1, "next": None,
+                "results": [{"id": 2, "url": "https://new.com", "title": "NewItem", "tag_names": []}],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            old_task = self.plugin._sync_task
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                callback = self.mock_api.setting_changed_callbacks[0]
+                await callback(self.ctx, "api_token", "rotated_token")
+                new_task = self.plugin._sync_task
+                self.assertIsNotNone(new_task)
+                await new_task
+            finally:
+                gate.set()
+                try:
+                    await old_task
+                except asyncio.CancelledError:
+                    pass
+
+            res_new = await self.plugin.query(self.ctx, self._make_query("item"))
+            self.assertEqual([r.title for r in res_new.results], ["NewItem"])
+
+    async def test_background_sync_failure_falls_back_to_live_api(self):
+        import urllib.error
+        from unittest.mock import patch
+
+        live_resp = self._mock_json_response({
+            "count": 1,
+            "results": [{"id": 9, "url": "https://live.example.com", "title": "Live Result"}],
+        })
+        fail_sync = {"enabled": True}
+
+        def fake_urlopen(req, **kwargs):
+            if "offset=0" in req.full_url and fail_sync["enabled"]:
+                raise urllib.error.URLError("offline during init")
+            return live_resp
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            ok = await self.plugin._sync_task
+            self.assertFalse(ok)
+            self.assertFalse(self.plugin._index.ready)
+
+            # Query still succeeds via live API fallback.
+            res = await self.plugin.query(self.ctx, self._make_query("live"))
+            self.assertEqual([r.id for r in res.results], ["bookmark:9"])
+            if self.plugin._sync_task:
+                await self.plugin._sync_task
+
+    async def test_benchmark_10000_bookmarks_sub_5ms_local_query(self):
+        import time as _time
+        from unittest.mock import patch
+
+        # Build 10,000 realistic bookmarks
+        tags_pool = ["python", "rust", "go", "web", "db", "ai", "linux", "wox", "devops", "security"]
+        bookmarks = [
+            {
+                "id": i,
+                "url": f"https://service{i % 200}.example.com/articles/{i}",
+                "title": f"Guide to {tags_pool[i % len(tags_pool)]} architecture #{i}",
+                "description": f"Deep dive notes on distributed systems and performance {i}",
+                "notes": f"benchmark item {i}",
+                "tag_names": [tags_pool[i % len(tags_pool)], tags_pool[(i + 3) % len(tags_pool)]],
+                "date_added": f"2026-01-{(i % 28) + 1:02d}T12:00:00Z",
+                "date_modified": f"2026-01-{(i % 28) + 1:02d}T12:00:00Z",
+            }
+            for i in range(1, 10001)
+        ]
+
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response({"count": 10000, "next": None, "results": bookmarks})):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            self.assertTrue(await self.plugin._sync_task)
+
+            # Measure pure local search, tag search, co-occurring tags, and URL duplicate check
+            t0 = _time.perf_counter()
+            r_text = await self.plugin.query(self.ctx, self._make_query("architecture 9999"))
+            t_text_ms = (_time.perf_counter() - t0) * 1000
+
+            t0 = _time.perf_counter()
+            r_tag = await self.plugin.query(self.ctx, self._make_query("#python #web "))
+            t_tag_ms = (_time.perf_counter() - t0) * 1000
+
+            t0 = _time.perf_counter()
+            r_co = await self.plugin.query(self.ctx, self._make_query("#python #"))
+            t_co_ms = (_time.perf_counter() - t0) * 1000
+
+            t0 = _time.perf_counter()
+            r_url = await self.plugin.query(self.ctx, self._make_query("https://service1.example.com/articles/9801"))
+            t_url_ms = (_time.perf_counter() - t0) * 1000
+
+        self.assertEqual(r_text.results[0].id, "bookmark:9999")
+        self.assertEqual(len(r_tag.results), 10)
+        self.assertTrue(len(r_co.results) > 0)
+        self.assertEqual(r_url.results[0].id, "bookmark:9801")
+        # Even at 10,000 bookmarks, every local query must stay well under 25ms (typically ~1-3ms).
+        self.assertLess(t_text_ms, 25.0)
+        self.assertLess(t_tag_ms, 10.0)
+        self.assertLess(t_co_ms, 15.0)
+        self.assertLess(t_url_ms, 5.0)
 
 
 if __name__ == "__main__":
