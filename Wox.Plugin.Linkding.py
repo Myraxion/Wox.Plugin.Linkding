@@ -44,6 +44,7 @@
 #       "bookmark_already_exists": "⚠️ Already bookmarked",
 #       "preview_existing_bookmark": "### ⚠️ Already bookmarked\n- **Title**: {title}\n- **URL**: `{url}`\n- **Existing tags**: {tags}",
 #       "preview_save_bookmark": "### 🔖 Save bookmark to Linkding\n- **URL**: `{url}`\n- **Tags**: {tags}\n> Press Enter to save. Linkding will fetch the page title and description in the background.",
+#       "preview_save_bookmark_with_title": "### 🔖 Save bookmark to Linkding\n- **Title**: {title}\n- **URL**: `{url}`\n- **Tags**: {tags}\n> Press Enter to save.",
 #       "preview_no_tags": "None",
 #       "prompt_save_bookmark": "Press Enter to save bookmark",
 #       "action_save_bookmark": "Save Bookmark",
@@ -92,6 +93,7 @@
 #       "bookmark_already_exists": "⚠️ 该 URL 已收藏",
 #       "preview_existing_bookmark": "### ⚠️ 该 URL 已收藏\n- **标题**：{title}\n- **网址**：`{url}`\n- **已有标签**：{tags}",
 #       "preview_save_bookmark": "### 🔖 保存书签至 Linkding\n- **目标网址**：`{url}`\n- **标签**：{tags}\n> 按 Enter 立即保存，Linkding 将在后台自动抓取网页标题和描述",
+#       "preview_save_bookmark_with_title": "### 🔖 保存书签至 Linkding\n- **标题**：{title}\n- **目标网址**：`{url}`\n- **标签**：{tags}\n> 按 Enter 立即保存",
 #       "preview_no_tags": "无",
 #       "prompt_save_bookmark": "按回车添加书签",
 #       "action_save_bookmark": "保存书签",
@@ -201,12 +203,13 @@ Single-file Python SDK plugin integrating Wox launcher with Linkding.
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import Any, Awaitable, Callable
 import asyncio
 import base64
 import gzip
 import http.client
 import json
+import logging
 import re
 import sys
 import time
@@ -258,6 +261,9 @@ LINKDING_ICON_SVG = (
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wox.Plugin.Linkding/1.2.0"
 
+_logger = logging.getLogger(__name__)
+_ActionCallback = Callable[[Context, ActionContext], Awaitable[None]]
+
 SCHEME_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 IPV4_REGEX = re.compile(
     r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?::\d+)?(?:[/?#].*)?$"
@@ -280,8 +286,9 @@ class _EmptyIntent:
 @dataclass(frozen=True, slots=True)
 class _SaveUrlIntent:
     url: str
-    tags: List[str]
+    tags: list[str]
     is_selection: bool
+    title: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -301,48 +308,52 @@ class _SearchIntent:
     search_text: str
 
 
-_QueryIntent = Union[
-    _EmptyIntent,
-    _SaveUrlIntent,
-    _TagBrowseIntent,
-    _SelectionSearchIntent,
-    _SearchIntent,
-]
+_QueryIntent = (
+    _EmptyIntent
+    | _SaveUrlIntent
+    | _TagBrowseIntent
+    | _SelectionSearchIntent
+    | _SearchIntent
+)
 
 
-def _normalize_url(token: str) -> Optional[str]:
+def _normalize_url(token: str) -> str | None:
     if SCHEME_REGEX.match(token):
         return token
-    if LOCALHOST_REGEX.match(token) or token.startswith("127.0.0.1"):
-        if IPV4_REGEX.match(token) or LOCALHOST_REGEX.match(token):
-            return f"http://{token}"
-    if IPV4_REGEX.match(token) or DOMAIN_REGEX.match(token):
+    if LOCALHOST_REGEX.match(token):
+        return f"http://{token}"
+    if IPV4_REGEX.match(token):
+        return f"http://{token}" if token.startswith("127.0.0.1") else f"https://{token}"
+    if DOMAIN_REGEX.match(token):
         return f"https://{token}"
     return None
 
 
-def _parse_url_and_tags(input_text: str) -> tuple[str, List[str]]:
+def _parse_url_and_tags(input_text: str) -> tuple[str, list[str], str]:
     parts = input_text.strip().split()
     if not parts:
-        return "", []
+        return "", [], ""
 
     first = parts[0]
     normalized = _normalize_url(first)
     if not normalized:
-        return "", []
+        return "", [], ""
 
     is_explicit_scheme = bool(SCHEME_REGEX.match(first))
-    tags: List[str] = []
+    tags: list[str] = []
+    title_parts: list[str] = []
     for p in parts[1:]:
         if p.startswith("#"):
             if len(p) > 1:
                 tag = p[1:].strip()
                 if tag and tag not in tags:
                     tags.append(tag)
-        elif not is_explicit_scheme:
-            return "", []
+        elif is_explicit_scheme:
+            title_parts.append(p)
+        else:
+            return "", [], ""
 
-    return normalized, tags
+    return normalized, tags, " ".join(title_parts)
 
 
 def _parse_query_intent(query: Query) -> _QueryIntent:
@@ -361,9 +372,9 @@ def _parse_query_intent(query: Query) -> _QueryIntent:
     if not search_text:
         return _EmptyIntent(is_selection=is_selection)
 
-    url, tags = _parse_url_and_tags(search_text)
+    url, tags, title = _parse_url_and_tags(search_text)
     if url:
-        return _SaveUrlIntent(url=url, tags=tags, is_selection=is_selection)
+        return _SaveUrlIntent(url=url, tags=tags, is_selection=is_selection, title=title)
 
     if not is_selection:
         tokens = raw_search.split()
@@ -401,11 +412,13 @@ ACTION_OPEN_SVG = (
 class _FaviconCache:
     """Download, deduplicate, and cache bookmark favicons with TTL and size cap."""
 
+    MAX_FAVICON_BYTES: int = 256 * 1024
+
     def __init__(self, ttl: float = 300.0, max_size: int = 512) -> None:
         self._ttl = ttl
         self._max_size = max_size
-        self._cache: Dict[str, tuple[float, Optional[WoxImage]]] = {}
-        self._downloads: Dict[str, asyncio.Task[Optional[WoxImage]]] = {}
+        self._cache: dict[str, tuple[float, WoxImage | None]] = {}
+        self._downloads: dict[str, asyncio.Task[WoxImage | None]] = {}
 
     def clear(self) -> None:
         self._cache.clear()
@@ -413,13 +426,13 @@ class _FaviconCache:
             task.cancel()
         self._downloads.clear()
 
-    def get_cached(self, url: str) -> tuple[bool, Optional[WoxImage]]:
+    def get_cached(self, url: str) -> tuple[bool, WoxImage | None]:
         cached = self._cache.get(url)
         if cached is not None and (time.time() - cached[0]) < self._ttl:
             return True, cached[1]
         return False, None
 
-    async def fetch(self, url: str) -> Optional[WoxImage]:
+    async def fetch(self, url: str) -> WoxImage | None:
         fresh, image = self.get_cached(url)
         if fresh:
             return image
@@ -429,13 +442,13 @@ class _FaviconCache:
             self._downloads[url] = task
         return await asyncio.shield(task)
 
-    def _put_cache(self, url: str, image: Optional[WoxImage]) -> None:
+    def _put_cache(self, url: str, image: WoxImage | None) -> None:
         self._cache.pop(url, None)
         self._cache[url] = (time.time(), image)
         while len(self._cache) > self._max_size:
             self._cache.pop(next(iter(self._cache)))
 
-    async def _download(self, url: str) -> Optional[WoxImage]:
+    async def _download(self, url: str) -> WoxImage | None:
         try:
             image = await asyncio.to_thread(self._fetch_http, url)
             self._put_cache(url, image)
@@ -444,16 +457,18 @@ class _FaviconCache:
             if self._downloads.get(url) is asyncio.current_task():
                 self._downloads.pop(url, None)
 
-    @staticmethod
-    def _fetch_http(url: str) -> Optional[WoxImage]:
+    @classmethod
+    def _fetch_http(cls, url: str) -> WoxImage | None:
         # Favicons are static resources, not API calls. In particular, never send
         # the API token to a favicon URL or its redirects.
         request = urllib.request.Request(url, headers={"Accept": "image/*", "User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
-                data = response.read()
                 mime = response.headers.get_content_type()
-            if not data or not mime.startswith("image/"):
+                if not mime.startswith("image/"):
+                    return None
+                data = response.read(cls.MAX_FAVICON_BYTES + 1)
+            if not data or len(data) > cls.MAX_FAVICON_BYTES:
                 return None
             if mime == "image/svg+xml":
                 return WoxImage.new_svg(data.decode("utf-8"))
@@ -471,7 +486,7 @@ class _QueryPublication:
         self._ctx = ctx
         self._favicons = favicons
         self._active = True
-        self._selection: Optional[asyncio.Task[Optional[Result]]] = None
+        self._selection: asyncio.Task[Result | None] | None = None
         self._icon_tasks: set[asyncio.Task[None]] = set()
 
     def close(self) -> None:
@@ -482,7 +497,7 @@ class _QueryPublication:
             if not task.done():
                 task.cancel()
 
-    def prepare(self, results: List[Result]) -> None:
+    def prepare(self, results: list[Result]) -> None:
         # URL icons are internal markers until replaced with cached data or the
         # Linkding SVG. Never delegate the fallback to Wox's generic placeholder.
         for result in results:
@@ -494,7 +509,7 @@ class _QueryPublication:
             icons = [result.icon]
             if preview_data:
                 icons.extend(item.icon for item in preview_data.items if item.icon)
-            pending: List[tuple[WoxImage, str]] = []
+            pending: list[tuple[WoxImage, str]] = []
             preview_changed = False
             for icon in icons:
                 if icon.image_type != WoxImageType.URL:
@@ -516,7 +531,7 @@ class _QueryPublication:
 
     def start_selection(
         self, load: Callable[[], Awaitable[Result]],
-    ) -> Callable[[Context, ActionContext], Awaitable[None]]:
+    ) -> _ActionCallback:
         self._selection = asyncio.create_task(self._publish_selection(load))
         return self._expand_when_ready
 
@@ -524,7 +539,7 @@ class _QueryPublication:
         if self._icon_tasks:
             await asyncio.gather(*tuple(self._icon_tasks), return_exceptions=True)
 
-    async def _publish_selection(self, load: Callable[[], Awaitable[Result]]) -> Optional[Result]:
+    async def _publish_selection(self, load: Callable[[], Awaitable[Result]]) -> Result | None:
         result = await load()
         if not self._active:
             return None
@@ -536,8 +551,8 @@ class _QueryPublication:
         return result if updated else None
 
     async def _refresh_icons(
-        self, result: Result, preview_data: Optional[WoxPreviewListData],
-        pending: List[tuple[WoxImage, str]],
+        self, result: Result, preview_data: WoxPreviewListData | None,
+        pending: list[tuple[WoxImage, str]],
     ) -> None:
         images = await asyncio.gather(*(self._favicons.fetch(url) for _, url in pending))
         if self._selection is not None and await self._selection_result() is None:
@@ -560,7 +575,7 @@ class _QueryPublication:
             preview=result.preview if preview_data else None,
         ))
 
-    async def _selection_result(self) -> Optional[Result]:
+    async def _selection_result(self) -> Result | None:
         if self._selection is None:
             return None
         try:
@@ -609,7 +624,7 @@ class _IndexedBookmark:
         "extra_lower",
     )
 
-    def __init__(self, bookmark: Dict[str, Any]) -> None:
+    def __init__(self, bookmark: dict[str, Any]) -> None:
         self.bm_id: Any = bookmark.get("id")
         self.url: str = bookmark.get("url") or ""
         self.title: str = bookmark.get("title") or bookmark.get("website_title") or ""
@@ -628,8 +643,8 @@ class _IndexedBookmark:
     def matches_term(self, term: str) -> bool:
         return term in self.title_lower or term in self.url_lower or term in self.extra_lower
 
-    def to_dict(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
             "url": self.url,
             "title": self.title,
             "tag_names": list(self.tag_names),
@@ -646,6 +661,7 @@ class _BookmarkStore:
 
     INDEX_PAGE_SIZE: int = 500
     INDEX_SYNC_TTL: float = 300.0
+    INDEX_SYNC_RETRY_COOLDOWN: float = 30.0
     INDEX_FULL_SYNC_TTL: float = 1800.0
     TAG_CACHE_TTL: float = 300.0
     BOOKMARK_CACHE_TTL: float = 30.0
@@ -655,21 +671,22 @@ class _BookmarkStore:
         self._auto_sync: bool = auto_sync
         self._url: str = ""
         self._token: str = ""
-        self._by_key: Dict[Any, _IndexedBookmark] = {}
-        self._entries: List[_IndexedBookmark] = []
-        self._tag_to_indices: Dict[str, List[int]] = {}
-        self._all_tags: List[str] = []
-        self._by_url: Dict[str, _IndexedBookmark] = {}
+        self._by_key: dict[Any, _IndexedBookmark] = {}
+        self._entries: list[_IndexedBookmark] = []
+        self._tag_to_indices: dict[str, list[int]] = {}
+        self._all_tags: list[str] = []
+        self._by_url: dict[str, _IndexedBookmark] = {}
         self._ready: bool = False
         self._last_sync_time: float = 0.0
+        self._last_sync_attempt_time: float = 0.0
         self._last_full_sync_time: float = 0.0
         self._last_modified_iso: str = ""
         self._index_version: int = 0
-        self._sync_task: Optional[asyncio.Task[bool]] = None
-        self._tag_cache: Optional[List[str]] = None
+        self._sync_task: asyncio.Task[bool] | None = None
+        self._tag_cache: list[str] | None = None
         self._tag_cache_time: float = 0.0
         self._tag_cache_version: int = 0
-        self._bookmark_cache: Dict[tuple[str, int], tuple[float, Dict[str, Any]]] = {}
+        self._bookmark_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
         self._bookmark_cache_version: int = 0
 
     def configure(self, url: str, token: str, *, trigger_sync: bool = False) -> None:
@@ -694,7 +711,7 @@ class _BookmarkStore:
 
         if is_full:
             start_url = f"{url}/api/bookmarks/?limit={self.INDEX_PAGE_SIZE}&offset=0"
-            base_by_key: Dict[Any, _IndexedBookmark] = {}
+            base_by_key: dict[Any, _IndexedBookmark] = {}
         else:
             since = urllib.parse.quote(self._last_modified_iso, safe="")
             start_url = f"{url}/api/bookmarks/?modified_since={since}&limit={self.INDEX_PAGE_SIZE}"
@@ -702,7 +719,10 @@ class _BookmarkStore:
 
         try:
             state = await asyncio.to_thread(self._sync_worker, start_url, base_by_key, token)
-        except Exception:
+        except Exception as exc:
+            _logger.debug("Background bookmark index sync failed: %s", exc)
+            if version == self._index_version:
+                self._last_sync_attempt_time = time.time()
             return False
 
         if version != self._index_version:
@@ -717,20 +737,27 @@ class _BookmarkStore:
         self._by_url = by_url
         self._ready = True
         self._last_sync_time = sync_time
+        self._last_sync_attempt_time = sync_time
         if is_full:
             self._last_full_sync_time = sync_time
         self._last_modified_iso = max_modified or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         return True
 
-    async def wait_for_sync(self) -> Optional[bool]:
+    async def wait_for_sync(self) -> bool | None:
         if self._sync_task is None:
             return None
         return await self._sync_task
 
-    async def search_bookmarks(self, search_text: str, limit: int) -> Dict[str, Any]:
+    @staticmethod
+    def _uses_remote_query_syntax(query: str) -> bool:
+        if '"' in query:
+            return True
+        return any(tok.startswith("!") and len(tok) > 1 for tok in query.split())
+
+    async def search_bookmarks(self, search_text: str, limit: int) -> dict[str, Any]:
         search_text = search_text.strip()
         self._ensure_index_fresh()
-        if self._ready:
+        if self._ready and not self._uses_remote_query_syntax(search_text):
             return self._search_local(search_text, limit)
 
         cache_key = (search_text, limit)
@@ -749,7 +776,7 @@ class _BookmarkStore:
                 self._bookmark_cache.pop(next(iter(self._bookmark_cache)))
         return resp_data
 
-    async def get_tags(self) -> List[str]:
+    async def get_tags(self) -> list[str]:
         self._ensure_index_fresh()
         if self._ready:
             return list(self._all_tags)
@@ -767,20 +794,20 @@ class _BookmarkStore:
             self._tag_cache_time = time.time()
         return tags
 
-    async def get_cooccurring_tags(self, prefix_query: str) -> Dict[str, int]:
+    async def get_cooccurring_tags(self, prefix_query: str) -> dict[str, int]:
         prefix_query = prefix_query.strip()
         self._ensure_index_fresh()
-        if self._ready:
+        if self._ready and not self._uses_remote_query_syntax(prefix_query):
             return self._cooccurring_tags_local(prefix_query)
 
         resp_data = await self.search_bookmarks(prefix_query, 100)
-        tag_counts: Dict[str, int] = {}
+        tag_counts: dict[str, int] = {}
         for bm in resp_data.get("results", []):
             for tag in bm.get("tag_names", []):
                 tag_counts[tag] = tag_counts.get(tag, 0) + 1
         return tag_counts
 
-    async def find_bookmark_by_url(self, url: str) -> Optional[Dict[str, Any]]:
+    async def find_bookmark_by_url(self, url: str) -> dict[str, Any] | None:
         self._ensure_index_fresh()
         if self._ready:
             return self._find_by_url_local(url)
@@ -790,8 +817,11 @@ class _BookmarkStore:
         check_data = await asyncio.to_thread(self._fetch_json_http, req)
         return check_data.get("bookmark")
 
-    async def save_bookmark(self, url: str, tags: List[str]) -> Dict[str, Any]:
-        payload = json.dumps({"url": url, "tag_names": tags}).encode("utf-8")
+    async def save_bookmark(self, url: str, tags: list[str], title: str = "") -> dict[str, Any]:
+        body: dict[str, Any] = {"url": url, "tag_names": tags}
+        if title:
+            body["title"] = title
+        payload = json.dumps(body).encode("utf-8")
         req = self._create_request(
             f"{self._url}/api/bookmarks/",
             data=payload,
@@ -804,6 +834,7 @@ class _BookmarkStore:
             merged = {
                 **created,
                 "url": created.get("url") or url,
+                "title": created.get("title") or title,
                 "tag_names": created.get("tag_names") if created.get("tag_names") is not None else list(tags),
             }
             self._upsert_local(merged)
@@ -830,10 +861,11 @@ class _BookmarkStore:
         self._by_url.clear()
         self._ready = False
         self._last_sync_time = 0.0
+        self._last_sync_attempt_time = 0.0
         self._last_full_sync_time = 0.0
         self._last_modified_iso = ""
 
-    def _schedule_sync(self, *, force_full: bool = False) -> Optional[asyncio.Task[bool]]:
+    def _schedule_sync(self, *, force_full: bool = False) -> asyncio.Task[bool] | None:
         if not self._url or not self._token:
             return None
         if self._sync_task and not self._sync_task.done():
@@ -845,7 +877,12 @@ class _BookmarkStore:
         return task
 
     def _ensure_index_fresh(self) -> None:
-        if self._auto_sync and (not self._ready or (time.time() - self._last_sync_time) >= self.INDEX_SYNC_TTL):
+        if not self._auto_sync:
+            return
+        now = time.time()
+        if (now - self._last_sync_attempt_time) < self.INDEX_SYNC_RETRY_COOLDOWN:
+            return
+        if not self._ready or (now - self._last_sync_time) >= self.INDEX_SYNC_TTL:
             self._schedule_sync()
 
     def _needs_full_sync(self, now: float) -> bool:
@@ -854,10 +891,10 @@ class _BookmarkStore:
     def _create_request(
         self,
         url: str,
-        data: Optional[bytes] = None,
-        method: Optional[str] = None,
-        content_type: Optional[str] = None,
-        api_token: Optional[str] = None,
+        data: bytes | None = None,
+        method: str | None = None,
+        content_type: str | None = None,
+        api_token: str | None = None,
     ) -> urllib.request.Request:
         token = self._token if api_token is None else api_token
         headers = {
@@ -873,43 +910,54 @@ class _BookmarkStore:
         return urllib.request.Request(url, data=data, headers=headers)
 
     @staticmethod
-    def _fetch_json_http(req: urllib.request.Request) -> Dict[str, Any]:
+    def _fetch_json_http(req: urllib.request.Request) -> dict[str, Any]:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = resp.read()
             if resp.headers.get("Content-Encoding") == "gzip":
                 data = gzip.decompress(data)
             return json.loads(data.decode("utf-8"))
 
+    @staticmethod
+    def _resolve_next_url(base_url: str, raw_next: Any) -> str | None:
+        if not isinstance(raw_next, str) or not raw_next:
+            return None
+        base = urllib.parse.urlsplit(base_url)
+        joined = urllib.parse.urlsplit(urllib.parse.urljoin(base_url, raw_next))
+        if joined.netloc.lower() != base.netloc.lower():
+            raise ValueError("Refusing cross-origin pagination URL")
+        # Keep the configured scheme and host (handles reverse-proxy http:// downgrade and relative paths).
+        return urllib.parse.urlunsplit((base.scheme, base.netloc, joined.path, joined.query, ""))
+
     def _sync_worker(
-        self, start_url: str, base_by_key: Dict[Any, _IndexedBookmark], api_token: str,
-    ) -> tuple[Dict[Any, _IndexedBookmark], List[_IndexedBookmark], Dict[str, List[int]], List[str], Dict[str, _IndexedBookmark], str]:
-        next_url: Optional[str] = start_url
+        self, start_url: str, base_by_key: dict[Any, _IndexedBookmark], api_token: str,
+    ) -> tuple[dict[Any, _IndexedBookmark], list[_IndexedBookmark], dict[str, list[int]], list[str], dict[str, _IndexedBookmark], str]:
+        next_url: str | None = start_url
         while next_url:
             req = self._create_request(next_url, api_token=api_token)
             resp_data = self._fetch_json_http(req)
             for bm in resp_data.get("results", []):
                 base_by_key[self._bookmark_key(bm)] = _IndexedBookmark(bm)
-            next_url = resp_data.get("next") or None
+            next_url = self._resolve_next_url(start_url, resp_data.get("next"))
         entries, tag_to_indices, all_tags, by_url, max_modified = self._build_state(base_by_key)
         return base_by_key, entries, tag_to_indices, all_tags, by_url, max_modified
 
     @staticmethod
-    def _bookmark_key(bm: Dict[str, Any]) -> Any:
+    def _bookmark_key(bm: dict[str, Any]) -> Any:
         bm_id = bm.get("id")
         return ("id", bm_id) if bm_id is not None else ("url", bm.get("url", ""))
 
     @classmethod
     def _build_state(
-        cls, entries_by_key: Dict[Any, _IndexedBookmark],
-    ) -> tuple[List[_IndexedBookmark], Dict[str, List[int]], List[str], Dict[str, _IndexedBookmark], str]:
+        cls, entries_by_key: dict[Any, _IndexedBookmark],
+    ) -> tuple[list[_IndexedBookmark], dict[str, list[int]], list[str], dict[str, _IndexedBookmark], str]:
         entries = sorted(
             entries_by_key.values(),
             key=lambda e: (e.date_added, e.bm_id or 0),
             reverse=True,
         )
-        tag_to_indices: Dict[str, List[int]] = {}
-        tag_display: Dict[str, str] = {}
-        by_url: Dict[str, _IndexedBookmark] = {}
+        tag_to_indices: dict[str, list[int]] = {}
+        tag_display: dict[str, str] = {}
+        by_url: dict[str, _IndexedBookmark] = {}
         max_modified = ""
 
         for idx, entry in enumerate(entries):
@@ -932,7 +980,7 @@ class _BookmarkStore:
         all_tags = sorted(tag_display.values(), key=lambda t: (-len(tag_to_indices[t.lower()]), t.lower()))
         return entries, tag_to_indices, all_tags, by_url, max_modified
 
-    def _upsert_local(self, bookmark: Dict[str, Any]) -> None:
+    def _upsert_local(self, bookmark: dict[str, Any]) -> None:
         # Optimistically update local entries without advancing the server sync watermark.
         updated = dict(self._by_key)
         updated[self._bookmark_key(bookmark)] = _IndexedBookmark(bookmark)
@@ -944,9 +992,9 @@ class _BookmarkStore:
         self._by_url = by_url
 
     @staticmethod
-    def _parse_query(query: str) -> tuple[List[str], List[str]]:
-        required_tags: List[str] = []
-        text_terms: List[str] = []
+    def _parse_query(query: str) -> tuple[list[str], list[str]]:
+        required_tags: list[str] = []
+        text_terms: list[str] = []
         for tok in query.strip().split():
             if tok.startswith("#") and len(tok) > 1:
                 required_tags.append(tok[1:].lower())
@@ -954,10 +1002,10 @@ class _BookmarkStore:
                 text_terms.append(tok.lower())
         return required_tags, text_terms
 
-    def _candidate_indices(self, required_tags: List[str]) -> Optional[List[int]]:
+    def _candidate_indices(self, required_tags: list[str]) -> list[int] | None:
         if not required_tags:
             return None
-        posting_lists: List[List[int]] = []
+        posting_lists: list[list[int]] = []
         for tag in required_tags:
             indices = self._tag_to_indices.get(tag)
             if not indices:
@@ -973,7 +1021,7 @@ class _BookmarkStore:
                 return []
         return [idx for idx in posting_lists[0] if idx in common]
 
-    def _search_local(self, query: str, limit: int) -> Dict[str, Any]:
+    def _search_local(self, query: str, limit: int) -> dict[str, Any]:
         required_tags, text_terms = self._parse_query(query)
         candidate_indices = self._candidate_indices(required_tags)
         entries = self._entries
@@ -990,9 +1038,9 @@ class _BookmarkStore:
             }
 
         candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
-        b0: List[_IndexedBookmark] = []
-        b1: List[_IndexedBookmark] = []
-        b2: List[_IndexedBookmark] = []
+        b0: list[_IndexedBookmark] = []
+        b1: list[_IndexedBookmark] = []
+        b2: list[_IndexedBookmark] = []
         total = 0
 
         for entry in candidates:
@@ -1011,13 +1059,13 @@ class _BookmarkStore:
 
         return {"count": total, "results": [e.to_dict() for e in (b0 + b1 + b2)[:limit]]}
 
-    def _cooccurring_tags_local(self, prefix_query: str) -> Dict[str, int]:
+    def _cooccurring_tags_local(self, prefix_query: str) -> dict[str, int]:
         required_tags, text_terms = self._parse_query(prefix_query)
         candidate_indices = self._candidate_indices(required_tags)
         entries = self._entries
         candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
 
-        tag_counts: Dict[str, int] = {}
+        tag_counts: dict[str, int] = {}
         for entry in candidates:
             if text_terms and not all(entry.matches_term(term) for term in text_terms):
                 continue
@@ -1025,7 +1073,7 @@ class _BookmarkStore:
                 tag_counts[tag] = tag_counts.get(tag, 0) + 1
         return tag_counts
 
-    def _find_by_url_local(self, url: str) -> Optional[Dict[str, Any]]:
+    def _find_by_url_local(self, url: str) -> dict[str, Any] | None:
         hit = self._by_url.get(url)
         if hit is None:
             stripped = url.rstrip("/")
@@ -1040,20 +1088,21 @@ class LinkdingPlugin(Plugin):
         self.api_token: str = ""
         self.max_results: int = 20
         self._store: _BookmarkStore = _BookmarkStore(auto_sync=auto_sync)
-        self._publication: Optional[_QueryPublication] = None
+        self._publication: _QueryPublication | None = None
         self._favicons: _FaviconCache = _FaviconCache(max_size=favicon_cache_max_size)
 
+    DEFAULT_TRIGGER_KEYWORD = "ld"
     TOOLBAR_MSG_ID = "linkding:status"
 
     @staticmethod
-    def _parse_max_results(raw_value: Optional[str]) -> int:
+    def _parse_max_results(raw_value: str | None) -> int:
         if raw_value and raw_value.strip().isdigit():
             parsed = int(raw_value.strip())
             if parsed > 0:
                 return parsed
         return 20
 
-    def _apply_setting(self, key: str, value: Optional[str]) -> None:
+    def _apply_setting(self, key: str, value: str | None) -> None:
         if key == "linkding_url":
             self.linkding_url = value.strip().rstrip("/") if value else ""
         elif key == "api_token":
@@ -1094,7 +1143,7 @@ class LinkdingPlugin(Plugin):
     async def sync_index(self, *, force_full: bool = False) -> bool:
         return await self._store.sync(force_full=force_full)
 
-    async def wait_for_sync(self) -> Optional[bool]:
+    async def wait_for_sync(self) -> bool | None:
         return await self._store.wait_for_sync()
 
     async def wait_for_icons(self) -> None:
@@ -1119,7 +1168,7 @@ class LinkdingPlugin(Plugin):
         publication.prepare(response.results)
         return response
 
-    def _bookmark_icon(self, bookmark: Dict[str, Any]) -> WoxImage:
+    def _bookmark_icon(self, bookmark: dict[str, Any]) -> WoxImage:
         url = bookmark.get("favicon_url")
         return WoxImage.new_url(url) if url else WoxImage.new_svg(LINKDING_ICON_SVG)
 
@@ -1147,7 +1196,9 @@ class LinkdingPlugin(Plugin):
 
         if isinstance(intent, _SaveUrlIntent):
             await self._clear_status(ctx)
-            return await self._handle_url_input(ctx, intent.url, intent.tags, is_selection=intent.is_selection)
+            return await self._handle_url_input(
+                ctx, intent.url, intent.tags, intent.title, is_selection=intent.is_selection
+            )
 
         if isinstance(intent, _TagBrowseIntent):
             return await self._handle_tag_browsing(
@@ -1169,7 +1220,7 @@ class LinkdingPlugin(Plugin):
                 results=[self._error_result(e, "i18n:error_search_bookmarks")],
             )
 
-        raw_bookmarks: List[Dict[str, Any]] = resp_data.get("results", [])
+        raw_bookmarks: list[dict[str, Any]] = resp_data.get("results", [])
         total_count = resp_data.get("count", len(raw_bookmarks))
         await self._show_status(ctx, await self._translate(ctx, "toolbar_bookmarks_found", count=total_count))
 
@@ -1201,7 +1252,7 @@ class LinkdingPlugin(Plugin):
         ])
 
     def _bookmark_result(
-        self, bookmark: Dict[str, Any], web_search_url: str, score: float = 0.0,
+        self, bookmark: dict[str, Any], web_search_url: str, score: float = 0.0,
     ) -> Result:
         bookmark_id = bookmark.get("id")
         url = bookmark.get("url", "")
@@ -1250,13 +1301,16 @@ class LinkdingPlugin(Plugin):
         try:
             await self._clear_status(ctx)
             resp_data = await self._store.search_bookmarks(search_text, self.max_results)
-            trigger_keyword = query.trigger_keyword or "ld"
+            trigger_keyword = query.trigger_keyword or self.DEFAULT_TRIGGER_KEYWORD
             if not query.trigger_keyword:
                 # Resolve in the background so Enter needs no settings read.
                 configured_keywords = json.loads(
                     await self.api.get_setting(ctx, "TriggerKeywords") or "[]"
                 )
-                trigger_keyword = next((keyword for keyword in configured_keywords if keyword != "*"), "ld")
+                trigger_keyword = next(
+                    (keyword for keyword in configured_keywords if keyword != "*"),
+                    self.DEFAULT_TRIGGER_KEYWORD,
+                )
             return await self._selection_bookmark_result(
                 ctx, search_text, trigger_keyword, resp_data.get("results", []),
             )
@@ -1269,7 +1323,7 @@ class LinkdingPlugin(Plugin):
             return self._selection_entry(status, [WoxPreviewListItem(title=status)], [])
 
     def _selection_entry(
-        self, subtitle: str, items: List[WoxPreviewListItem], actions: List[ResultAction],
+        self, subtitle: str, items: list[WoxPreviewListItem], actions: list[ResultAction],
     ) -> Result:
         return Result(
             id="selection:bookmarks",
@@ -1284,8 +1338,8 @@ class LinkdingPlugin(Plugin):
         )
 
     def _selection_actions(
-        self, search_text: str, expand: Callable[[Context, ActionContext], Awaitable[None]],
-    ) -> List[ResultAction]:
+        self, search_text: str, expand: _ActionCallback,
+    ) -> list[ResultAction]:
         return [
             ResultAction(
                 name="i18n:selection_action_expand", icon=WoxImage.new_svg(ACTION_SEARCH_SVG),
@@ -1300,7 +1354,7 @@ class LinkdingPlugin(Plugin):
         ]
 
     async def _selection_bookmark_result(
-        self, ctx: Context, search_text: str, trigger_keyword: str, bookmarks: List[Dict[str, Any]],
+        self, ctx: Context, search_text: str, trigger_keyword: str, bookmarks: list[dict[str, Any]],
     ) -> Result:
         actions = self._selection_actions(search_text, self._create_change_query_action(trigger_keyword, search_text))
         if not bookmarks:
@@ -1347,7 +1401,7 @@ class LinkdingPlugin(Plugin):
         return template.format(**values)
 
     async def _url_preview(
-        self, ctx: Context, template_key: str, url: str, tags: List[str], title: str = "",
+        self, ctx: Context, template_key: str, url: str, tags: list[str], title: str = "",
     ) -> WoxPreview:
         tags_md = " ".join(f"`#{tag}`" for tag in tags) if tags else await self._translate(ctx, "preview_no_tags")
         return WoxPreview(
@@ -1355,19 +1409,19 @@ class LinkdingPlugin(Plugin):
             preview_data=await self._translate(ctx, template_key, title=title, url=url, tags=tags_md),
         )
 
-    def _create_open_url_action(self, target_url: str):
+    def _create_open_url_action(self, target_url: str) -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
             webbrowser.open(target_url)
 
         return _action
 
-    def _create_copy_url_action(self, target_url: str):
+    def _create_copy_url_action(self, target_url: str) -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
             await self.api.copy(ctx, CopyParams(type=CopyType.TEXT, text=target_url))
 
         return _action
 
-    def _create_change_query_action(self, trigger_keyword: str, search_text: str):
+    def _create_change_query_action(self, trigger_keyword: str, search_text: str) -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
             await self.api.change_query(
                 ctx,
@@ -1380,7 +1434,7 @@ class LinkdingPlugin(Plugin):
         return _action
 
     async def _handle_url_input(
-        self, ctx: Context, url: str, tags: List[str], *, is_selection: bool = False
+        self, ctx: Context, url: str, tags: list[str], title: str = "", *, is_selection: bool = False
     ) -> QueryResponse:
         layout = QueryLayout(result_preview_width_ratio=0.6) if is_selection else QueryLayout()
 
@@ -1402,15 +1456,16 @@ class LinkdingPlugin(Plugin):
                 )
         else:
             tags_str = " ".join(f"#{tag}" for tag in tags)
+            sub_parts = [part for part in (title, url, tags_str) if part]
             result = Result(
                 id=f"bookmark:save:{url}",
                 title="i18n:prompt_save_bookmark",
-                sub_title=f"{url} · {tags_str}" if tags_str else url,
+                sub_title=" · ".join(sub_parts),
                 icon=WoxImage.new_svg(LINKDING_ICON_SVG),
                 actions=[
                     ResultAction(
                         name="i18n:action_save_bookmark", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
-                        is_default=True, action=self._create_save_bookmark_action(url, tags),
+                        is_default=True, action=self._create_save_bookmark_action(url, tags, title),
                     ),
                     ResultAction(
                         name="i18n:action_open_url", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
@@ -1419,13 +1474,14 @@ class LinkdingPlugin(Plugin):
                 ],
             )
             if is_selection:
-                result.preview = await self._url_preview(ctx, "preview_save_bookmark", url, tags)
+                template_key = "preview_save_bookmark_with_title" if title else "preview_save_bookmark"
+                result.preview = await self._url_preview(ctx, template_key, url, tags, title)
         return QueryResponse(results=[result], layout=layout)
 
-    def _create_save_bookmark_action(self, target_url: str, tags: List[str]):
+    def _create_save_bookmark_action(self, target_url: str, tags: list[str], title: str = "") -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
             try:
-                await self._store.save_bookmark(target_url, tags)
+                await self._store.save_bookmark(target_url, tags, title=title)
                 msg = await self.api.get_translation(ctx, "notify_bookmark_created")
                 await self.api.notify(ctx, f"{msg}: {target_url}")
             except Exception as e:
@@ -1439,11 +1495,11 @@ class LinkdingPlugin(Plugin):
         ctx: Context,
         query: Query,
         tag_prefix: str,
-        selected_tags: Optional[set[str]] = None,
+        selected_tags: set[str] | None = None,
         raw_prefix: str = "",
     ) -> QueryResponse:
         is_cooccurring = bool(raw_prefix.strip())
-        tag_counts: Dict[str, int] = {}
+        tag_counts: dict[str, int] = {}
 
         try:
             if is_cooccurring:
@@ -1493,8 +1549,8 @@ class LinkdingPlugin(Plugin):
                 ]
             )
 
-        trigger = query.trigger_keyword or "ld"
-        results: List[Result] = []
+        trigger = query.trigger_keyword or self.DEFAULT_TRIGGER_KEYWORD
+        results: list[Result] = []
         total_matching = len(matching_tags)
         for index, tag in enumerate(matching_tags[: self.max_results]):
             actions = [
@@ -1506,7 +1562,7 @@ class LinkdingPlugin(Plugin):
                     action=self._create_select_tag_action(tag, trigger, raw_prefix),
                 ),
             ]
-            tails: List[ResultTail] = []
+            tails: list[ResultTail] = []
             if is_cooccurring and tag in tag_counts:
                 tails.append(
                     ResultTail(
@@ -1532,7 +1588,7 @@ class LinkdingPlugin(Plugin):
 
         return QueryResponse(results=results)
 
-    def _create_select_tag_action(self, tag: str, trigger_keyword: str, raw_prefix: str = ""):
+    def _create_select_tag_action(self, tag: str, trigger_keyword: str, raw_prefix: str = "") -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
             await self.api.change_query(
                 ctx,

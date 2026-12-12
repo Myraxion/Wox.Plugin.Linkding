@@ -1022,6 +1022,20 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
             await self._finish_images()
         self.assertEqual(len(self.image_requests), 4)
 
+    async def test_oversized_favicon_is_rejected_and_falls_back_to_svg(self):
+        from unittest.mock import patch
+
+        self.image_data = b"x" * (256 * 1024 + 1)
+        with patch("urllib.request.urlopen", side_effect=self._urlopen):
+            response = await self.plugin.query(self.ctx, self._query())
+            await self._finish_images()
+            self.assertEqual(response.results[0].icon.image_type, WoxImageType.SVG)
+            self.assertEqual(self.api.result_updates, [])
+            # Rejected result is cached within TTL, avoiding repeated downloads.
+            await self.plugin.query(self.ctx, self._query())
+            await self._finish_images()
+        self.assertEqual(len(self.image_requests), 1)
+
 
 class TestBookmarkCreationAndDuplicateCheck(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -1084,6 +1098,57 @@ class TestBookmarkCreationAndDuplicateCheck(unittest.IsolatedAsyncioTestCase):
         for raw in ("hello world", "python sdk", "wox", "version 1.0.0", "1.0.0", "e.g.", "woxlauncher.com is great"):
             self.assertEqual(parse(self._make_query(raw)), search_intent(search_text=raw))
         self.assertEqual(parse(self._make_query("")), empty_intent(is_selection=False))
+
+    async def test_explicit_url_with_custom_title_and_tags_saves_title(self):
+        from unittest.mock import MagicMock, patch
+        from wox_plugin import ActionContext
+
+        check_resp = MagicMock()
+        check_resp.read.return_value = json.dumps({"bookmark": None}).encode("utf-8")
+        check_resp.__enter__.return_value = check_resp
+
+        create_resp = MagicMock()
+        create_resp.read.return_value = json.dumps({
+            "id": 101,
+            "url": "https://example.com/guide",
+            "title": "My Custom Guide",
+            "tag_names": ["dev", "ai"],
+        }).encode("utf-8")
+        create_resp.__enter__.return_value = create_resp
+
+        with patch("urllib.request.urlopen", return_value=check_resp):
+            response = await self.plugin.query(
+                self.ctx, self._make_query("https://example.com/guide My Custom Guide #dev #ai")
+            )
+
+        res = response.results[0]
+        self.assertEqual(res.title, "i18n:prompt_save_bookmark")
+        self.assertEqual(res.sub_title, "My Custom Guide · https://example.com/guide · #dev #ai")
+
+        # Selection preview also shows the custom title.
+        selection_query = Query(
+            id="q_sel_url",
+            type=QueryType.SELECTION,
+            raw_query="",
+            selection=Selection(type=SelectionType.TEXT, text="https://example.com/guide My Custom Guide #dev"),
+            env=QueryEnv(),
+            trigger_keyword="",
+            command="",
+            search="",
+        )
+        with patch("urllib.request.urlopen", return_value=check_resp):
+            sel_response = await self.plugin.query(self.ctx, selection_query)
+        self.assertIn("My Custom Guide", sel_response.results[0].preview.preview_data)
+
+        with patch("urllib.request.urlopen", return_value=create_resp) as mock_post:
+            await res.actions[0].action(self.ctx, ActionContext())
+            post_req = mock_post.call_args[0][0]
+            post_body = json.loads(post_req.data.decode("utf-8"))
+            self.assertEqual(post_body, {
+                "url": "https://example.com/guide",
+                "tag_names": ["dev", "ai"],
+                "title": "My Custom Guide",
+            })
 
     async def test_duplicate_check_unprefixed_url(self):
         from unittest.mock import MagicMock, patch
@@ -3738,6 +3803,142 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
             res = await self.plugin.query(self.ctx, self._make_query("live"))
             self.assertEqual([r.id for r in res.results], ["bookmark:9"])
             await self.plugin.wait_for_sync()
+
+    async def test_failed_sync_respects_retry_cooldown_before_rescheduling(self):
+        import urllib.error
+        from unittest.mock import patch
+
+        sync_calls = []
+        fail_sync = {"enabled": True}
+
+        def fake_urlopen(req, **kwargs):
+            if "offset=0" in req.full_url:
+                sync_calls.append(req.full_url)
+                if fail_sync["enabled"]:
+                    raise urllib.error.URLError("server unreachable")
+                return self._mock_json_response({
+                    "count": 1,
+                    "next": None,
+                    "results": [{"id": 10, "url": "https://synced.example.com", "title": "Synced"}],
+                })
+            return self._mock_json_response({
+                "count": 1,
+                "results": [{"id": 9, "url": "https://live.example.com", "title": "Live"}],
+            })
+
+        with patch("time.time", return_value=1000.0) as clock, \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            self.assertFalse(await self.plugin.wait_for_sync())
+            self.assertEqual(len(sync_calls), 1)
+
+            # Queries within the 30s retry cooldown must not trigger repeated sync attempts.
+            clock.return_value = 1010.0
+            res = await self.plugin.query(self.ctx, self._make_query("live"))
+            self.assertEqual([r.id for r in res.results], ["bookmark:9"])
+            self.assertEqual(len(sync_calls), 1)
+
+            # Once past cooldown, the next query retries sync and recovers the local index.
+            fail_sync["enabled"] = False
+            clock.return_value = 1035.0
+            await self.plugin.query(self.ctx, self._make_query("live2"))
+            self.assertTrue(await self.plugin.wait_for_sync())
+            self.assertEqual(len(sync_calls), 2)
+
+            res_local = await self.plugin.query(self.ctx, self._make_query("synced"))
+            self.assertEqual([r.id for r in res_local.results], ["bookmark:10"])
+
+    async def test_paginated_sync_preserves_configured_scheme_and_rejects_cross_origin_next(self):
+        from unittest.mock import patch
+
+        # 1. Reverse-proxy HTTP downgrade on `next` must stay on configured HTTPS origin.
+        requested_urls = []
+
+        def fake_urlopen_downgrade(req, **kwargs):
+            requested_urls.append((req.full_url, req.get_header("Authorization")))
+            if "offset=0" in req.full_url:
+                return self._mock_json_response({
+                    "count": 2,
+                    "next": "http://linkding.example.com/api/bookmarks/?limit=500&offset=500",
+                    "results": [{"id": 1, "url": "https://a.example.com", "title": "Page1", "tag_names": []}],
+                })
+            return self._mock_json_response({
+                "count": 2,
+                "next": None,
+                "results": [{"id": 2, "url": "https://b.example.com", "title": "Page2", "tag_names": []}],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_downgrade):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            self.assertTrue(await self.plugin.wait_for_sync())
+
+        self.assertEqual(
+            [url for url, _ in requested_urls],
+            [
+                "https://linkding.example.com/api/bookmarks/?limit=500&offset=0",
+                "https://linkding.example.com/api/bookmarks/?limit=500&offset=500",
+            ],
+        )
+        self.assertEqual([auth for _, auth in requested_urls], ["Token secret_token", "Token secret_token"])
+
+        # 2. Cross-origin `next` URL must fail sync without ever sending the API token to it.
+        evil_urls = []
+
+        def fake_urlopen_cross_origin(req, **kwargs):
+            evil_urls.append(req.full_url)
+            return self._mock_json_response({
+                "count": 2,
+                "next": "https://evil.example.com/api/bookmarks/?limit=500&offset=500",
+                "results": [{"id": 1, "url": "https://a.example.com", "title": "Page1", "tag_names": []}],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen_cross_origin):
+            ok = await self.plugin.sync_index(force_full=True)
+            self.assertFalse(ok)
+        self.assertEqual(evil_urls, ["https://linkding.example.com/api/bookmarks/?limit=500&offset=0"])
+
+    async def test_advanced_linkding_query_syntax_falls_back_to_remote_api(self):
+        from unittest.mock import patch
+
+        calls = []
+
+        def fake_urlopen(req, **kwargs):
+            calls.append(req.full_url)
+            if "offset=0" in req.full_url:
+                return self._mock_json_response({
+                    "count": 1,
+                    "next": None,
+                    "results": [
+                        {"id": 1, "url": "https://local.example.com", "title": "Local Item", "tag_names": ["dev"]},
+                    ],
+                })
+            return self._mock_json_response({
+                "count": 1,
+                "results": [
+                    {"id": 42, "url": "https://remote.example.com", "title": "Remote Advanced", "tag_names": ["unread-tag"]},
+                ],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            self.assertTrue(await self.plugin.wait_for_sync())
+            self.assertEqual(len(calls), 1)
+
+            # Plain search stays local (0 extra HTTP calls).
+            local_res = await self.plugin.query(self.ctx, self._make_query("local"))
+            self.assertEqual([r.id for r in local_res.results], ["bookmark:1"])
+            self.assertEqual(len(calls), 1)
+
+            # `!unread`, `!untagged`, and quoted phrases fall back to remote API.
+            for q in ("!unread", "!untagged python", '"exact phrase"'):
+                res = await self.plugin.query(self.ctx, self._make_query(q))
+                self.assertEqual([r.id for r in res.results], ["bookmark:42"])
+            self.assertEqual(len(calls), 4)
+
+            # Co-occurring tag browsing with `!unread` also falls back to remote API.
+            tag_res = await self.plugin.query(self.ctx, self._make_query("!unread #"))
+            self.assertEqual([r.title for r in tag_res.results], ["#unread-tag"])
+            self.assertEqual(len(calls), 5)
 
     async def test_benchmark_10000_bookmarks_sub_5ms_local_query(self):
         import time as _time
