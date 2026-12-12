@@ -29,14 +29,17 @@
 ## ✨ Features
 
 - 🔍 **Instant Bookmark Search**
-  - Type `ld <keyword>` to perform full-text search across bookmark titles, descriptions, and URLs.
-- 🏷️ **Tag Browsing & Filtering**
+  - Powered by a background-synced local bookmark index, typing `ld <keyword>` searches across bookmark titles, descriptions, notes, and URLs in sub-milliseconds.
+  - Supports advanced Linkding query syntax (e.g., `!unread`, `!untagged`, `"exact phrase"`) by automatically delegating those queries to the remote Linkding API.
+- 🏷️ **Tag Browsing & Co-occurring Tag Filtering**
   - Type `ld #` to list all tags; type `ld #<prefix>` (e.g., `ld #dev`) for real-time, case-insensitive prefix filtering.
+  - Supports multi-tag co-occurring filtering (e.g., `ld #dev #`), scoping candidates to tags present in the current matching subset with occurrence counts to avoid zero-result combinations.
 - ➕ **Smart Bookmark Creation**
-  - Type or paste a URL directly (e.g., `ld https://...` or `ld woxlauncher.com`) to automatically switch to bookmark creation mode.
+  - Type or paste a URL directly (e.g., `ld https://...` or `ld woxlauncher.com`) to check for duplicates and switch to bookmark creation mode.
   - Quick tag assignment: `ld woxlauncher.com #tech #dev` automatically extracts space-separated `#tag`s and applies them to the bookmark.
+  - Custom title support: non-tag words after an explicit-scheme URL are saved as the bookmark title (e.g., `ld https://example.com My Title #dev`).
 - 📌 **Selection Query Support**
-  - Select text or a URL and press the Wox Selection hotkey to interact with Linkding: recognized URLs trigger duplicate checking and quick saving, while plain text triggers bookmark search.
+  - Select text or a URL and press the Wox Selection hotkey to interact with Linkding: recognized URLs trigger duplicate checking and quick saving, while plain text shows a bookmark preview list that expands into an interactive search on Enter.
 
 ---
 
@@ -54,7 +57,7 @@
 2. Configure the following fields:
    - **Linkding URL**: Base URL of your Linkding instance (e.g., `https://linkding.example.com`, without trailing slash).
    - **API Token**: The REST API Token copied in the previous step.
-   - **Max Results**: Maximum number of search results to display (default: `10`).
+   - **Max Results**: Maximum number of search results to display (default: `20`).
 
 ---
 
@@ -65,9 +68,12 @@
 | **Basic Search** | `ld python` | Search bookmarks containing "python", displaying title, URL, and associated tags |
 | **Browse All Tags** | `ld #` | List all available tags |
 | **Filter Tags by Prefix** | `ld #dev` | Filter tags starting with "dev"; select a tag and press Enter to autocomplete |
+| **Co-occurring Tags** | `ld #dev #` | Show only tags that co-occur with `#dev` bookmarks along with match counts |
 | **Tag + Keyword Search** | `ld #dev fastapi` | Search for bookmarks tagged `dev` that also match "fastapi" |
+| **Advanced Query Syntax** | `ld !unread` / `ld "exact phrase"` | Delegate Linkding filter and exact-phrase syntax directly to the server |
 | **Quick Add Bookmark** | `ld https://news.ycombinator.com` | Check if URL exists, press Enter to quickly save |
 | **Add Bookmark with Tags** | `ld https://github.com #dev #git` | Save bookmark and automatically attach `dev` and `git` tags |
+| **Add with Custom Title** | `ld https://github.com GitHub Home #dev` | Save bookmark with a custom title and attached tags |
 
 ---
 
