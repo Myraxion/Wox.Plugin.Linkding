@@ -47,3 +47,7 @@ _Avoid_: Related tag, sub-tag, candidate tag, child tag
 **Query Debounce Interval**:
 The host-level delay in milliseconds after the user stops typing before the launcher invokes the plugin query, balancing keystroke responsiveness against redundant network requests.
 _Avoid_: Delay, debounce time, search pause, typing lag
+
+**Bookmark Store**:
+The plugin's unified data source for searching bookmarks, listing tags and co-occurring tags, checking duplicate URLs, and saving new bookmarks, combining local synchronized state with remote fallback access.
+_Avoid_: Index manager, cache layer, API client, repository

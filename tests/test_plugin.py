@@ -393,28 +393,37 @@ class TestBookmarkSearch(unittest.IsolatedAsyncioTestCase):
             search=search,
         )
 
-    async def test_routing_ignores_url_and_tag(self):
-        # Queries matching URL pattern route to _handle_url_input, not _search_bookmarks
-        # Queries matching # tag prefix do not trigger bookmark search
-        from unittest.mock import AsyncMock, patch
+    def test_routing_classifies_url_tag_and_search_intents(self):
+        parse = self.module._parse_query_intent
 
-        with patch.object(self.plugin, "_search_bookmarks") as mock_search, \
-             patch.object(self.plugin, "_handle_url_input", new_callable=AsyncMock) as mock_handle_url, \
-             patch.object(self.plugin, "_handle_tag_browsing", new_callable=AsyncMock) as mock_handle_tag:
-            mock_handle_url.return_value = QueryResponse(results=[])
-            mock_handle_tag.return_value = QueryResponse(results=[])
-
-            res1 = await self.plugin.query(self.ctx, self._make_query("https://example.com/page"))
-            mock_handle_url.assert_called_with(self.ctx, "https://example.com/page", [], is_selection=False)
-
-            res2 = await self.plugin.query(self.ctx, self._make_query("http://insecure.org"))
-            mock_handle_url.assert_called_with(self.ctx, "http://insecure.org", [], is_selection=False)
-
-            q3 = self._make_query("#python")
-            res3 = await self.plugin.query(self.ctx, q3)
-            mock_handle_tag.assert_called_with(self.ctx, q3, "python", selected_tags=set(), raw_prefix="")
-
-            mock_search.assert_not_called()
+        self.assertEqual(
+            parse(self._make_query("https://example.com/page")),
+            self.module._SaveUrlIntent(url="https://example.com/page", tags=[], is_selection=False),
+        )
+        self.assertEqual(
+            parse(self._make_query("http://insecure.org")),
+            self.module._SaveUrlIntent(url="http://insecure.org", tags=[], is_selection=False),
+        )
+        self.assertEqual(
+            parse(self._make_query("#python")),
+            self.module._TagBrowseIntent(tag_prefix="python", selected_tags=set(), raw_prefix=""),
+        )
+        self.assertEqual(
+            parse(self._make_query("#python #web ")),
+            self.module._SearchIntent(search_text="#python #web"),
+        )
+        self.assertEqual(
+            parse(self._make_query("#python #w")),
+            self.module._TagBrowseIntent(tag_prefix="w", selected_tags={"python"}, raw_prefix="#python "),
+        )
+        self.assertEqual(
+            parse(Query(
+                id="sel", type=QueryType.SELECTION, raw_query="", env=QueryEnv(),
+                trigger_keyword="", command="", search="",
+                selection=Selection(type=SelectionType.TEXT, text="fastapi"),
+            )),
+            self.module._SelectionSearchIntent(search_text="fastapi"),
+        )
 
     async def test_search_normal_results_and_formatting(self):
         from unittest.mock import patch, MagicMock
@@ -705,7 +714,7 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
 
     async def _finish_images(self):
         # Synchronize background work; assertions below stay at the launcher/API seam.
-        await asyncio.gather(*tuple(self.plugin._favicons.refreshes))
+        await self.plugin.wait_for_icons()
 
     async def test_nonblocking_download_updates_rows_and_reuses_cached_image(self):
         from unittest.mock import patch
@@ -988,7 +997,8 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
                 await self.api.setting_changed_callbacks[0](self.ctx, "api_token", "replacement")
             finally:
                 self.image_gate.set()
-                await asyncio.gather(*tuple(self.plugin._favicons.refreshes), return_exceptions=True)
+                await self.plugin.wait_for_icons()
+                await asyncio.sleep(0)
             self.assertEqual(self.api.result_updates, [])
             response = await self.plugin.query(self.ctx, self._query())
             self.assertEqual(response.results[0].icon.image_type, WoxImageType.SVG)
@@ -998,7 +1008,8 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
     async def test_favicon_cache_enforces_max_size(self):
         from unittest.mock import patch
 
-        self.plugin._favicons.max_size = 2
+        self.plugin = self.module.LinkdingPlugin(auto_sync=False, favicon_cache_max_size=2)
+        await self.plugin.init(self.ctx, PluginInitParams(api=self.api, plugin_directory=str(Path.cwd())))
         with patch("urllib.request.urlopen", side_effect=self._urlopen):
             for i in range(3):
                 self.bookmarks[0]["favicon_url"] = f"https://linkding.example.com/static/icon{i}.png"
@@ -1046,61 +1057,33 @@ class TestBookmarkCreationAndDuplicateCheck(unittest.IsolatedAsyncioTestCase):
         )
 
     def test_parse_url_and_tags(self):
-        # Plain URL
-        url, tags = self.plugin._parse_url_and_tags("https://example.com")
-        self.assertEqual(url, "https://example.com")
-        self.assertEqual(tags, [])
+        parse = self.module._parse_query_intent
+        save_intent = self.module._SaveUrlIntent
+        search_intent = self.module._SearchIntent
+        empty_intent = self.module._EmptyIntent
 
-        # URL with multiple space-separated #tags
-        url, tags = self.plugin._parse_url_and_tags("https://example.com #tech #news")
-        self.assertEqual(url, "https://example.com")
-        self.assertEqual(tags, ["tech", "news"])
-
-        # URL with fragment and deduplicated tags
-        url, tags = self.plugin._parse_url_and_tags("https://example.com/docs#intro #python #python #dev")
-        self.assertEqual(url, "https://example.com/docs#intro")
-        self.assertEqual(tags, ["python", "dev"])
-
-        # Unprefixed URLs: domains (https)
-        url, tags = self.plugin._parse_url_and_tags("woxlauncher.com")
-        self.assertEqual(url, "https://woxlauncher.com")
-        self.assertEqual(tags, [])
-
-        url, tags = self.plugin._parse_url_and_tags("woxlauncher.com #dev #tool")
-        self.assertEqual(url, "https://woxlauncher.com")
-        self.assertEqual(tags, ["dev", "tool"])
-
-        url, tags = self.plugin._parse_url_and_tags("github.com/Wox-launcher/Wox")
-        self.assertEqual(url, "https://github.com/Wox-launcher/Wox")
-        self.assertEqual(tags, [])
-
-        # Unprefixed URLs: localhost and 127.0.0.1 (http)
-        url, tags = self.plugin._parse_url_and_tags("localhost:8080")
-        self.assertEqual(url, "http://localhost:8080")
-        self.assertEqual(tags, [])
-
-        url, tags = self.plugin._parse_url_and_tags("localhost:8080/api #local")
-        self.assertEqual(url, "http://localhost:8080/api")
-        self.assertEqual(tags, ["local"])
-
-        url, tags = self.plugin._parse_url_and_tags("127.0.0.1:8000")
-        self.assertEqual(url, "http://127.0.0.1:8000")
-        self.assertEqual(tags, [])
-
-        # Unprefixed URLs: other IPv4 (https)
-        url, tags = self.plugin._parse_url_and_tags("192.168.1.1:8080")
-        self.assertEqual(url, "https://192.168.1.1:8080")
-        self.assertEqual(tags, [])
+        url_cases = [
+            ("https://example.com", "https://example.com", []),
+            ("https://example.com #tech #news", "https://example.com", ["tech", "news"]),
+            ("https://example.com/docs#intro #python #python #dev", "https://example.com/docs#intro", ["python", "dev"]),
+            ("woxlauncher.com", "https://woxlauncher.com", []),
+            ("woxlauncher.com #dev #tool", "https://woxlauncher.com", ["dev", "tool"]),
+            ("github.com/Wox-launcher/Wox", "https://github.com/Wox-launcher/Wox", []),
+            ("localhost:8080", "http://localhost:8080", []),
+            ("localhost:8080/api #local", "http://localhost:8080/api", ["local"]),
+            ("127.0.0.1:8000", "http://127.0.0.1:8000", []),
+            ("192.168.1.1:8080", "https://192.168.1.1:8080", []),
+        ]
+        for raw, expected_url, expected_tags in url_cases:
+            self.assertEqual(
+                parse(self._make_query(raw)),
+                save_intent(url=expected_url, tags=expected_tags, is_selection=False),
+            )
 
         # Negative cases: plain text, single words, version numbers, or trailing non-tag words
-        self.assertEqual(self.plugin._parse_url_and_tags("hello world"), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags("python sdk"), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags("wox"), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags("version 1.0.0"), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags("1.0.0"), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags("e.g."), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags("woxlauncher.com is great"), ("", []))
-        self.assertEqual(self.plugin._parse_url_and_tags(""), ("", []))
+        for raw in ("hello world", "python sdk", "wox", "version 1.0.0", "1.0.0", "e.g.", "woxlauncher.com is great"):
+            self.assertEqual(parse(self._make_query(raw)), search_intent(search_text=raw))
+        self.assertEqual(parse(self._make_query("")), empty_intent(is_selection=False))
 
     async def test_duplicate_check_unprefixed_url(self):
         from unittest.mock import MagicMock, patch
@@ -1440,9 +1423,9 @@ class TestTagBrowsingAndSearch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(response.results), 1)
             self.assertEqual(response.results[0].title, "i18n:no_tags_found")
 
-        # Reset cache for Case 2
-        self.plugin._tag_cache = None
-        self.plugin._tag_cache_time = 0.0
+        # Trigger a setting change to invalidate the cached empty tag list for Case 2
+        callback = self.mock_api.setting_changed_callbacks[0]
+        await callback(self.ctx, "api_token", "secret_token")
 
         # Case 2: Tags exist, but none match user prefix
         tags_data = {"count": 1, "results": [{"id": 1, "name": "python"}]}
@@ -1636,20 +1619,12 @@ class TestTagBrowsingAndSearch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(response.results), 1)
             self.assertEqual(response.results[0].title, "i18n:error_auth_failed")
 
-        # Reset cache
-        self.plugin._tag_cache = None
-        self.plugin._tag_cache_time = 0.0
-
-        # Timeout
+        # Timeout (previous auth error must not have populated the tag cache)
         timeout_error = TimeoutError("timed out")
         with patch("urllib.request.urlopen", side_effect=timeout_error):
             response = await self.plugin.query(self.ctx, self._make_query("#"))
             self.assertEqual(len(response.results), 1)
             self.assertEqual(response.results[0].title, "i18n:error_timeout")
-
-        # Reset cache
-        self.plugin._tag_cache = None
-        self.plugin._tag_cache_time = 0.0
 
         # Network error
         url_error = urllib.error.URLError(reason="Connection refused")
@@ -3329,23 +3304,21 @@ class TestBookmarkSearchCache(unittest.IsolatedAsyncioTestCase):
     async def test_bookmark_cache_enforces_max_size(self):
         from unittest.mock import MagicMock, patch
 
-        self.plugin.BOOKMARK_CACHE_MAX_SIZE = 2
         mock_http_resp = MagicMock()
         mock_http_resp.read.return_value = json.dumps({"count": 0, "results": []}).encode("utf-8")
         mock_http_resp.__enter__.return_value = mock_http_resp
 
         with patch("urllib.request.urlopen", return_value=mock_http_resp) as mock_urlopen:
-            await self.plugin.query(self.ctx, self._make_query("alpha"))
-            await self.plugin.query(self.ctx, self._make_query("beta"))
-            await self.plugin.query(self.ctx, self._make_query("gamma"))
-            self.assertEqual(mock_urlopen.call_count, 3)
+            for idx in range(129):
+                await self.plugin.query(self.ctx, self._make_query(f"term-{idx}"))
+            self.assertEqual(mock_urlopen.call_count, 129)
 
-            # "beta" and "gamma" remain cached; "alpha" was evicted.
-            await self.plugin.query(self.ctx, self._make_query("gamma"))
-            self.assertEqual(mock_urlopen.call_count, 3)
+            # Most recent entry remains cached; oldest entry ("term-0") was evicted.
+            await self.plugin.query(self.ctx, self._make_query("term-128"))
+            self.assertEqual(mock_urlopen.call_count, 129)
 
-            await self.plugin.query(self.ctx, self._make_query("alpha"))
-            self.assertEqual(mock_urlopen.call_count, 4)
+            await self.plugin.query(self.ctx, self._make_query("term-0"))
+            self.assertEqual(mock_urlopen.call_count, 130)
 
 
 class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
@@ -3448,8 +3421,7 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            self.assertIsNotNone(self.plugin._sync_task)
-            synced = await self.plugin._sync_task
+            synced = await self.plugin.wait_for_sync()
             self.assertTrue(synced)
             self.assertEqual(len(calls), 2)
 
@@ -3509,7 +3481,7 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            await self.plugin._sync_task
+            await self.plugin.wait_for_sync()
             self.assertEqual(len(calls), 1)
 
             prompt = await self.plugin.query(self.ctx, self._make_query("https://b.example.com #dev #newtag"))
@@ -3524,6 +3496,74 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
             tags = await self.plugin.query(self.ctx, self._make_query("#new"))
             self.assertEqual(len(calls), 2)
             self.assertEqual([r.title for r in tags.results], ["#newtag"])
+
+    async def test_local_save_preserves_server_sync_watermark(self):
+        from unittest.mock import patch
+        from wox_plugin import ActionContext
+
+        initial = {
+            "count": 1,
+            "next": None,
+            "results": [
+                {
+                    "id": 1,
+                    "url": "https://a.example.com",
+                    "title": "Alpha",
+                    "tag_names": ["dev"],
+                    "date_added": "2026-01-01T00:00:00Z",
+                    "date_modified": "2026-01-01T00:00:00Z",
+                },
+            ],
+        }
+        created_local = {
+            "id": 2,
+            "url": "https://local.example.com",
+            "title": "Local Save",
+            "tag_names": ["dev"],
+            "date_added": "2026-01-05T00:00:00Z",
+            "date_modified": "2026-01-05T00:00:00Z",
+        }
+        incremental_delta = {
+            "count": 1,
+            "next": None,
+            "results": [
+                {
+                    "id": 3,
+                    "url": "https://remote.example.com",
+                    "title": "Remote Between",
+                    "tag_names": ["remote"],
+                    "date_added": "2026-01-03T00:00:00Z",
+                    "date_modified": "2026-01-03T00:00:00Z",
+                },
+            ],
+        }
+        urls_called = []
+
+        def fake_urlopen(req, **kwargs):
+            urls_called.append((req.get_method(), req.full_url))
+            if req.get_method() == "POST":
+                return self._mock_json_response(created_local)
+            if "modified_since=" in req.full_url:
+                return self._mock_json_response(incremental_delta)
+            return self._mock_json_response(initial)
+
+        with patch("time.time", return_value=1000.0) as clock, \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            self.assertTrue(await self.plugin.wait_for_sync())
+
+            prompt = await self.plugin.query(self.ctx, self._make_query("https://local.example.com #dev"))
+            await prompt.results[0].actions[0].action(self.ctx, ActionContext())
+
+            # Advance past sync TTL: incremental sync must still use the server watermark (2026-01-01),
+            # not the locally saved bookmark's newer timestamp (2026-01-05).
+            clock.return_value = 1350.0
+            await self.plugin.query(self.ctx, self._make_query("local"))
+            self.assertTrue(await self.plugin.wait_for_sync())
+
+            self.assertIn("modified_since=2026-01-01T00%3A00%3A00Z", urls_called[-1][1])
+            remote = await self.plugin.query(self.ctx, self._make_query("remote"))
+            self.assertEqual([r.id for r in remote.results], ["bookmark:3"])
 
     async def test_stale_while_revalidate_incremental_and_full_resync(self):
         from unittest.mock import patch
@@ -3565,7 +3605,7 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
         with patch("time.time", return_value=1000.0) as clock, \
              patch("urllib.request.urlopen", side_effect=fake_urlopen):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            await self.plugin._sync_task
+            await self.plugin.wait_for_sync()
             self.assertIn("offset=0", urls_called[0])
 
             # Advance past INDEX_SYNC_TTL (300s): query returns immediately from local index and triggers modified_since sync.
@@ -3573,7 +3613,7 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
             clock.return_value = 1350.0
             res_stale = await self.plugin.query(self.ctx, self._make_query("one"))
             self.assertEqual([r.id for r in res_stale.results], ["bookmark:1"])
-            await self.plugin._sync_task
+            await self.plugin.wait_for_sync()
             self.assertIn("modified_since=2026-01-02T00%3A00%3A00Z", urls_called[1])
 
             res_delta = await self.plugin.query(self.ctx, self._make_query("three"))
@@ -3583,7 +3623,7 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
             stage["step"] = 2
             clock.return_value = 3000.0
             await self.plugin.query(self.ctx, self._make_query("three"))
-            await self.plugin._sync_task
+            await self.plugin.wait_for_sync()
             self.assertIn("offset=0", urls_called[2])
 
             res_pruned = await self.plugin.query(self.ctx, self._make_query("one"))
@@ -3615,20 +3655,13 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            old_task = self.plugin._sync_task
             try:
                 await asyncio.wait_for(started.wait(), timeout=2)
                 callback = self.mock_api.setting_changed_callbacks[0]
                 await callback(self.ctx, "api_token", "rotated_token")
-                new_task = self.plugin._sync_task
-                self.assertIsNotNone(new_task)
-                await new_task
+                self.assertTrue(await self.plugin.wait_for_sync())
             finally:
                 gate.set()
-                try:
-                    await old_task
-                except asyncio.CancelledError:
-                    pass
 
             res_new = await self.plugin.query(self.ctx, self._make_query("item"))
             self.assertEqual([r.title for r in res_new.results], ["NewItem"])
@@ -3668,21 +3701,14 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            old_task = self.plugin._sync_task
             try:
                 await asyncio.wait_for(page1_started.wait(), timeout=2)
                 callback = self.mock_api.setting_changed_callbacks[0]
                 await callback(self.ctx, "linkding_url", "https://new-server.example.com")
                 await callback(self.ctx, "api_token", "new_secret_token")
-                new_task = self.plugin._sync_task
-                self.assertIsNotNone(new_task)
-                await new_task
+                self.assertTrue(await self.plugin.wait_for_sync())
             finally:
                 gate.set()
-                try:
-                    await old_task
-                except asyncio.CancelledError:
-                    pass
                 await asyncio.wait_for(page2_done.wait(), timeout=2)
 
         old_server_auths = [auth for url, auth in recorded if url.startswith("https://linkding.example.com/")]
@@ -3705,15 +3731,13 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
         with patch("urllib.request.urlopen", side_effect=fake_urlopen):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            ok = await self.plugin._sync_task
+            ok = await self.plugin.wait_for_sync()
             self.assertFalse(ok)
-            self.assertFalse(self.plugin._index.ready)
 
             # Query still succeeds via live API fallback.
             res = await self.plugin.query(self.ctx, self._make_query("live"))
             self.assertEqual([r.id for r in res.results], ["bookmark:9"])
-            if self.plugin._sync_task:
-                await self.plugin._sync_task
+            await self.plugin.wait_for_sync()
 
     async def test_benchmark_10000_bookmarks_sub_5ms_local_query(self):
         import time as _time
@@ -3737,7 +3761,7 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
         with patch("urllib.request.urlopen", return_value=self._mock_json_response({"count": 10000, "next": None, "results": bookmarks})):
             await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
-            self.assertTrue(await self.plugin._sync_task)
+            self.assertTrue(await self.plugin.wait_for_sync())
 
             # Measure pure local search, tag search, co-occurring tags, and URL duplicate check
             t0 = _time.perf_counter()
