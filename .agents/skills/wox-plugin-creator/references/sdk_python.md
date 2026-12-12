@@ -41,8 +41,8 @@ class Query:
 class QueryRefinement:
     id: str
     title: str
-    type: QueryRefinementType  # singleSelect | multiSelect | toggle | sort
-    hotkey: str  # cmd+t on macOS, ctrl+t on Windows/Linux
+    type: QueryRefinementType  # SINGLE_SELECT, MULTI_SELECT, or TOGGLE. SORT is deprecated; use SINGLE_SELECT.
+    hotkey: str  # e.g. cmd+shift+t on macOS, ctrl+shift+t on Windows/Linux
     options: list[QueryRefinementOption]
     default_value: list[str] = []
     persist: bool = False
@@ -52,6 +52,7 @@ class Result:
     icon: WoxImage
     sub_title: str = "" # Supports "i18n:key" prefix
     actions: List[ResultAction] = []
+    payloads: list[QueryResultPayload] = []
     score: float = 0.0
     context_data: Any = None
 
@@ -69,9 +70,9 @@ Action icons should be theme-adaptive SVG (`svg:` / inline markup with `var(--wo
 
 Return refinements on `QueryResponse.refinements`. Read selected values from `query.refinements` on the next query. See `references/refinements.md`.
 
-When assigned, refinement `hotkey` must be a real platform chord: `cmd+<key>` on macOS and `ctrl+<key>` on Windows/Linux. Detect `sys.platform == "darwin"` and emit the matching string. Do not write a literal `ctrl/cmd+t` token; an empty string leaves it unbound.
+Every refinement requires a non-empty `hotkey`. Prefer `Primary+Shift+<key>` and use `sys.platform == "darwin"` to choose `cmd` on macOS or `ctrl` on Windows and Linux.
 
-`ResultAction.hotkey` is optional too. Before assigning either an action or refinement binding, read [built-in hotkeys and collisions](hotkeys.md). Prefer the platform primary modifier for action defaults, avoid duplicate bindings, and keep the action accessible through the Action Panel when leaving it unbound.
+`ResultAction.hotkey` is optional. Prefer the platform primary modifier for action defaults. Check for conflicts before choosing a chord for either kind of binding. [Built-in hotkeys and collisions](hotkeys.md)
 
 ## Public API Methods
 
@@ -82,7 +83,8 @@ All methods are async and require `ctx`.
 - `change_query(ctx, query: PlainQuery)`: Update search bar.
 - `hide_app(ctx)`: Hide Wox.
 - `show_app(ctx)`: Show Wox.
-- `notify(ctx, message)`: Show notification.
+- `show_toast_msg(ctx, option)`: Show an independent global Toast without requiring an active plugin context. Legacy `notify(ctx, message)` is deprecated and also shows a Toast.
+- `show_toolbar_msg(ctx, msg)`: Show status in the active plugin context with no automatic timeout. Call `clear_toolbar_msg(ctx, id)` when it is no longer needed, or Wox clears it when the plugin context is left. Updating a message does not close it. For a selected global result, publish from `on_enter_plugin_query` using its context. See the skill's Toolbar status section.
 - `log(ctx, level, msg)`: Write log. Levels: `"Info"`, `"Error"`.
 - `copy(ctx, params: CopyParams)`: Copy text/image.
 - `is_visible(ctx)`: Check visibility.
@@ -93,6 +95,7 @@ On-disk cache goes in `get_cache_folder`. Do not store cache with `save_setting`
 
 - `get_cache_folder(ctx)`: Return `~/.wox/cache/plugins/<plugin-id>/`. Wox creates it if needed and deletes it on uninstall.
 - Call it once in `init()`, keep the path, and write downloads, thumbnails, fetched JSON, and other rebuildable snapshots under it.
+- If the path is empty, report the failure or disable caching. Pass the resolved path to background work; do not fall back to user data or the working directory.
 - Plugin setting writes are cloud-synced. A cache value saved as a setting is replicated on every change and fills sync history, even when the key is hidden from `SettingDefinitions`.
 - `is_local=True` keeps a small machine-local preference out of cloud sync. Do not use it as a cache store. `is_platform_specific` still syncs.
 - Do not invent `cache/`, `tmp/`, or `downloads/` next to the plugin file, under user data, or under a hardcoded folder name.
@@ -112,14 +115,60 @@ Prefer these APIs for user settings. A normal write syncs across machines throug
 - `save_setting(ctx, key, value, is_platform_specific)`: Save setting. Normal plugin settings are eligible for cloud sync, so pass `True` for platform-only values such as local paths, executable paths, shell commands, hotkeys, browser profiles, application paths, and system integrations.
 - `on_setting_changed(ctx, callback)`: Listen for changes.
 - `on_get_dynamic_setting(ctx, callback)`: Provide runtime-generated setting definitions for `dynamic` settings.
-- `on_mru_restore(ctx, callback)`: Rebuild a start-page result from stored `MRUData`. Declare the `mru` feature first. Return `None` when the item is stale. Put restore identity on action `ContextData` when building results. Return immediately from memory or local cache. Wox waits 300ms, then discards that start-page restore and shows the next MRU item. Do not fetch or call host APIs inside the callback.
+- `restore_query_result(self, ctx, request)` *(optional method on `Plugin`)*: Reconstruct a restorable result outside its original query (`request` is `RestoreQueryResultRequest` with `identity_key`, `data`, `title`, `sub_title`, `icon`, `env`). Return `None` when the item permanently no longer exists so Wox removes it from Homepage, or raise an exception for transient failures so Wox keeps the offline snapshot.
+- `on_mru_restore(ctx, callback)` *(deprecated)*: Legacy init callback kept only for older plugins. New plugins set `Result.restore = QueryResultRestore(...)` and implement `restore_query_result`.
 
 ### UI Updates
 
 - `update_result(ctx, result: UpdatableResult)`: Update one visible result in place. Keep the same id. See `SKILL.md`.
-- `push_results(ctx, query, results)`: Append results.
+- `push_results(ctx, query, results)`: Append results for the original query. The return value tells you whether Wox accepted the batch. See [query lifetimes and cancellation](query_lifecycle.md).
 - `refresh_query(ctx, param)`: Re-run the current query. Use only when rows must be added or removed. See `SKILL.md`.
-- `get_updatable_result(ctx, result_id)`: Get current result state.
+- `get_updatable_result(ctx, result_id)`: Get your plugin’s editable row, including its payloads and native actions.
+
+### Cross-plugin result actions
+
+A producer can return this text row from `query` and `restore_query_result`. Use the original text as the payload when the visible title is abbreviated.
+
+```python
+from wox_plugin import QueryResultPayload, Result, ResultPayloadType, WoxImage
+
+def excerpt(record_id: str, title: str, text: str) -> Result:
+    return Result(
+        title=title,
+        icon=WoxImage.new_emoji("📄"),
+        identity_key=record_id,
+        payloads=[QueryResultPayload(type=ResultPayloadType.TEXT, text=text)],
+    )
+```
+
+In a separate consumer, call `await register_quote_action(ctx, params.api)` during `init`. Define `copy_as_quote` and `line_prefix` in the consumer’s translations. On form submission this action copies the text with the user's chosen prefix on each line.
+
+```python
+from wox_plugin import (
+    Context, CopyParams, CopyType, PublicAPI, RegisterResultActionOption,
+    ResultActionDescriptor, ResultActionMatcher, ResultFormActionContext,
+    ResultPayloadType, create_textbox_setting,
+)
+
+async def register_quote_action(ctx: Context, api: PublicAPI) -> None:
+    async def submit(action_ctx: Context, subject: ResultFormActionContext) -> None:
+        prefix = subject.values["prefix"]
+        quoted = "\n".join(prefix + line for line in subject.payload.text.splitlines())
+        await api.copy(action_ctx, CopyParams(type=CopyType.TEXT, text=quoted))
+
+    result = await api.register_result_action(ctx, RegisterResultActionOption(
+        action=ResultActionDescriptor(
+            id="copy_as_quote", name="i18n:copy_as_quote", type="form",
+            matcher=ResultActionMatcher(types=[ResultPayloadType.TEXT]),
+            form=[create_textbox_setting("prefix", "i18n:line_prefix", default_value="> ")],
+        ),
+        on_submit=submit,
+    ))
+    if not result.success:
+        raise RuntimeError(result.err_msg)
+```
+
+For an execute action, supply `handler` and omit the form fields. The handler receives `ResultActionContext` with `payload` and `source`. To withdraw the action, pass `UnregisterResultActionOption(id="copy_as_quote")` to `await api.unregister_result_action(ctx, option)`. Packaged and single-file Python plugins use the same SDK models. [Matching, ownership and lifecycle](result_actions.md)
 
 ### Plugin Tools
 
@@ -132,7 +181,7 @@ Runtime-registered callable operations. Requires Wox >= 2.4.5. See `references/p
 
 ### AI
 
-- `ai_chat_stream(ctx, model, convs, options, callback)`: Stream LLM response.
+- `ai_chat_stream(ctx, model, conversations, callback, options=None)`: Stream LLM response. `model` is required. `options` is an optional `ChatOptions`.
 
 ### Internationalization (i18n)
 
@@ -227,18 +276,23 @@ async def _on_get_dynamic_setting(ctx, key):
 ## Usage Example
 
 ```python
-from wox_plugin import Plugin, Query, Result, WoxImage
+from wox_plugin import Plugin, Query, QueryResultRestore, Result, RestoreQueryResultRequest, WoxImage
 
 class HelloPlugin(Plugin):
     async def init(self, ctx, params):
         self.api = params.api
-        await self.api.on_mru_restore(ctx, self._on_mru_restore)
 
-    async def _on_mru_restore(self, ctx, mru_data):
-        item_id = (mru_data.context_data or {}).get("id")
+    async def restore_query_result(self, ctx, request: RestoreQueryResultRequest):
+        item_id = (request.data or {}).get("id") or request.identity_key
         if not item_id:
             return None
-        return Result(title=item_id, identity_key=item_id, actions=[])
+        return Result(
+            title=item_id,
+            identity_key=item_id,
+            icon=WoxImage.new_emoji("👋"),
+            restore=QueryResultRestore(data={"id": item_id}),
+            actions=[],
+        )
 
     async def query(self, ctx, query):
         # I18n with formatting
@@ -247,7 +301,9 @@ class HelloPlugin(Plugin):
 
         return [Result(
             title=title,
+            identity_key=f"hello:{query.search}",
             icon=WoxImage.new_emoji("👋"),
+            restore=QueryResultRestore(data={"id": query.search}),
             actions=[]
         )]
 
@@ -278,6 +334,8 @@ preview = WoxPreview(
 ```
 
 Set either `html` or `url`. Optional JSON fields are `injectCss`, `userAgent`, `cacheDisabled`, and `cacheKey` (defaults to the URL or HTML). Inline HTML has no plugin-relative base URL: embed CSS/images or use absolute resource URLs. This is browser content, not sanitized Markdown; use `html.escape` for untrusted text before interpolation.
+
+For dynamic updates to an existing inline HTML page, prefer script-mode updates through the existing result-update API. See [HTML preview updates](html_preview_updates.md) for examples and lifecycle rules. Keep returning complete current HTML from `query()`; do not replace the document for each progress update. This does not change the preview-selection guidance in `SKILL.md`.
 
 ## Structured query arguments and blocks
 
