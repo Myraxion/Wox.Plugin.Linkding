@@ -296,6 +296,21 @@ class TestPluginLifecycle(unittest.IsolatedAsyncioTestCase):
         await callback(ctx, "max_results", "25")
         self.assertEqual(self.plugin.max_results, 25)
 
+        await callback(ctx, "max_results", "0")
+        self.assertEqual(self.plugin.max_results, 20)
+
+    async def test_init_falls_back_when_max_results_is_zero(self):
+        mock_api = MockPublicAPI(initial_settings={
+            "linkding_url": "https://linkding.example.com",
+            "api_token": "secret_token",
+            "max_results": "0",
+        })
+        ctx = Context()
+        params = PluginInitParams(api=mock_api, plugin_directory=str(Path.cwd()))
+
+        await self.plugin.init(ctx, params)
+        self.assertEqual(self.plugin.max_results, 20)
+
 
 class TestPluginQuery(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -390,10 +405,10 @@ class TestBookmarkSearch(unittest.IsolatedAsyncioTestCase):
             mock_handle_tag.return_value = QueryResponse(results=[])
 
             res1 = await self.plugin.query(self.ctx, self._make_query("https://example.com/page"))
-            mock_handle_url.assert_called_with(self.ctx, "https://example.com/page")
+            mock_handle_url.assert_called_with(self.ctx, "https://example.com/page", [], is_selection=False)
 
             res2 = await self.plugin.query(self.ctx, self._make_query("http://insecure.org"))
-            mock_handle_url.assert_called_with(self.ctx, "http://insecure.org")
+            mock_handle_url.assert_called_with(self.ctx, "http://insecure.org", [], is_selection=False)
 
             q3 = self._make_query("#python")
             res3 = await self.plugin.query(self.ctx, q3)
@@ -690,7 +705,7 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
 
     async def _finish_images(self):
         # Synchronize background work; assertions below stay at the launcher/API seam.
-        await asyncio.gather(*tuple(self.plugin._favicon_refreshes))
+        await asyncio.gather(*tuple(self.plugin._favicons.refreshes))
 
     async def test_nonblocking_download_updates_rows_and_reuses_cached_image(self):
         from unittest.mock import patch
@@ -973,12 +988,28 @@ class TestBookmarkFavicons(unittest.IsolatedAsyncioTestCase):
                 await self.api.setting_changed_callbacks[0](self.ctx, "api_token", "replacement")
             finally:
                 self.image_gate.set()
-                await asyncio.gather(*tuple(self.plugin._favicon_refreshes), return_exceptions=True)
+                await asyncio.gather(*tuple(self.plugin._favicons.refreshes), return_exceptions=True)
             self.assertEqual(self.api.result_updates, [])
             response = await self.plugin.query(self.ctx, self._query())
             self.assertEqual(response.results[0].icon.image_type, WoxImageType.SVG)
             await self._finish_images()
         self.assertEqual(len(self.image_requests), 2)
+
+    async def test_favicon_cache_enforces_max_size(self):
+        from unittest.mock import patch
+
+        self.plugin._favicons.max_size = 2
+        with patch("urllib.request.urlopen", side_effect=self._urlopen):
+            for i in range(3):
+                self.bookmarks[0]["favicon_url"] = f"https://linkding.example.com/static/icon{i}.png"
+                await self.plugin.query(self.ctx, self._query(f"q{i}"))
+                await self._finish_images()
+            # icon0 was evicted; querying it again triggers a new download.
+            self.bookmarks[0]["favicon_url"] = "https://linkding.example.com/static/icon0.png"
+            response = await self.plugin.query(self.ctx, self._query("q_evicted"))
+            self.assertEqual(response.results[0].icon.image_type, WoxImageType.SVG)
+            await self._finish_images()
+        self.assertEqual(len(self.image_requests), 4)
 
 
 class TestBookmarkCreationAndDuplicateCheck(unittest.IsolatedAsyncioTestCase):
@@ -3295,6 +3326,27 @@ class TestBookmarkSearchCache(unittest.IsolatedAsyncioTestCase):
             await self.plugin.query(self.ctx, self._make_query("test"))
             self.assertEqual(mock_urlopen.call_count, 2)
 
+    async def test_bookmark_cache_enforces_max_size(self):
+        from unittest.mock import MagicMock, patch
+
+        self.plugin.BOOKMARK_CACHE_MAX_SIZE = 2
+        mock_http_resp = MagicMock()
+        mock_http_resp.read.return_value = json.dumps({"count": 0, "results": []}).encode("utf-8")
+        mock_http_resp.__enter__.return_value = mock_http_resp
+
+        with patch("urllib.request.urlopen", return_value=mock_http_resp) as mock_urlopen:
+            await self.plugin.query(self.ctx, self._make_query("alpha"))
+            await self.plugin.query(self.ctx, self._make_query("beta"))
+            await self.plugin.query(self.ctx, self._make_query("gamma"))
+            self.assertEqual(mock_urlopen.call_count, 3)
+
+            # "beta" and "gamma" remain cached; "alpha" was evicted.
+            await self.plugin.query(self.ctx, self._make_query("gamma"))
+            self.assertEqual(mock_urlopen.call_count, 3)
+
+            await self.plugin.query(self.ctx, self._make_query("alpha"))
+            self.assertEqual(mock_urlopen.call_count, 4)
+
 
 class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -3580,6 +3632,61 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
 
             res_new = await self.plugin.query(self.ctx, self._make_query("item"))
             self.assertEqual([r.title for r in res_new.results], ["NewItem"])
+
+    async def test_inflight_paginated_sync_uses_snapshotted_token(self):
+        import threading
+        from unittest.mock import patch
+
+        gate = threading.Event()
+        page1_started = asyncio.Event()
+        page2_done = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        recorded = []
+
+        def fake_urlopen(req, **kwargs):
+            recorded.append((req.full_url, req.get_header("Authorization")))
+            if req.full_url.startswith("https://linkding.example.com/") and "offset=0" in req.full_url:
+                loop.call_soon_threadsafe(page1_started.set)
+                gate.wait(timeout=5)
+                return self._mock_json_response({
+                    "count": 2,
+                    "next": "https://linkding.example.com/api/bookmarks/?limit=500&offset=500",
+                    "results": [{"id": 1, "url": "https://old1.com", "title": "Old1", "tag_names": []}],
+                })
+            if req.full_url.startswith("https://linkding.example.com/") and "offset=500" in req.full_url:
+                loop.call_soon_threadsafe(page2_done.set)
+                return self._mock_json_response({
+                    "count": 2,
+                    "next": None,
+                    "results": [{"id": 2, "url": "https://old2.com", "title": "Old2", "tag_names": []}],
+                })
+            return self._mock_json_response({
+                "count": 1,
+                "next": None,
+                "results": [{"id": 3, "url": "https://new.com", "title": "New", "tag_names": []}],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await self.plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            old_task = self.plugin._sync_task
+            try:
+                await asyncio.wait_for(page1_started.wait(), timeout=2)
+                callback = self.mock_api.setting_changed_callbacks[0]
+                await callback(self.ctx, "linkding_url", "https://new-server.example.com")
+                await callback(self.ctx, "api_token", "new_secret_token")
+                new_task = self.plugin._sync_task
+                self.assertIsNotNone(new_task)
+                await new_task
+            finally:
+                gate.set()
+                try:
+                    await old_task
+                except asyncio.CancelledError:
+                    pass
+                await asyncio.wait_for(page2_done.wait(), timeout=2)
+
+        old_server_auths = [auth for url, auth in recorded if url.startswith("https://linkding.example.com/")]
+        self.assertEqual(old_server_auths, ["Token secret_token", "Token secret_token"])
 
     async def test_background_sync_failure_falls_back_to_live_api(self):
         import urllib.error

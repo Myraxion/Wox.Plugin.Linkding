@@ -257,6 +257,7 @@ LINKDING_ICON_SVG = (
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wox.Plugin.Linkding/1.2.0"
 
+SCHEME_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 IPV4_REGEX = re.compile(
     r"^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?::\d+)?(?:[/?#].*)?$"
 )
@@ -288,7 +289,7 @@ ACTION_OPEN_SVG = (
 class _QueryPublication:
     """Own one query's publication lifetime and pending expansion."""
 
-    def __init__(self, api: Optional[PublicAPI], ctx: Context) -> None:
+    def __init__(self, api: PublicAPI, ctx: Context) -> None:
         self._api = api
         self._ctx = ctx
         self._active = True
@@ -341,7 +342,7 @@ class _QueryPublication:
 
     async def _expand_when_ready(self, ctx: Context, action_ctx: ActionContext) -> None:
         result = await self._selection_result()
-        if not result or not result.actions or not self._active or not self._api:
+        if not result or not result.actions or not self._active:
             return
         if not await self._api.is_visible(ctx) or not self._active:
             return
@@ -350,8 +351,6 @@ class _QueryPublication:
             await action(ctx, action_ctx)
 
     async def _update(self, update: UpdatableResult) -> bool:
-        if not self._api:
-            return False
         try:
             # Fast background work may finish before Wox displays the row.
             for _ in range(5):
@@ -388,7 +387,7 @@ class _IndexedBookmark:
         self.title: str = bookmark.get("title") or bookmark.get("website_title") or ""
         self.favicon_url: str = bookmark.get("favicon_url") or ""
         raw_tags = bookmark.get("tag_names") or []
-        self.tag_names: tuple[str, ...] = tuple(sys.intern(t) for t in raw_tags if isinstance(t, str) and t)
+        self.tag_names: tuple[str, ...] = tuple(sys.intern(t) for t in raw_tags if t)
         self.date_added: str = bookmark.get("date_added") or ""
         self.date_modified: str = bookmark.get("date_modified") or ""
         self.title_lower: str = self.title.lower()
@@ -571,35 +570,19 @@ class _BookmarkIndex:
         b2: List[_IndexedBookmark] = []
         total = 0
 
-        if len(text_terms) == 1:
-            t0 = text_terms[0]
-            for entry in candidates:
-                if t0 in entry.title_lower:
-                    total += 1
-                    if len(b0) < limit:
-                        b0.append(entry)
-                elif t0 in entry.url_lower:
-                    total += 1
-                    if len(b1) < limit:
-                        b1.append(entry)
-                elif t0 in entry.extra_lower:
-                    total += 1
-                    if len(b2) < limit:
-                        b2.append(entry)
-        else:
-            for entry in candidates:
-                if not all(entry.matches_term(term) for term in text_terms):
-                    continue
-                total += 1
-                title_l = entry.title_lower
-                if all(term in title_l for term in text_terms):
-                    if len(b0) < limit:
-                        b0.append(entry)
-                elif any(term in title_l or term in entry.url_lower for term in text_terms):
-                    if len(b1) < limit:
-                        b1.append(entry)
-                elif len(b2) < limit:
-                    b2.append(entry)
+        for entry in candidates:
+            if not all(entry.matches_term(term) for term in text_terms):
+                continue
+            total += 1
+            title_l = entry.title_lower
+            if all(term in title_l for term in text_terms):
+                if len(b0) < limit:
+                    b0.append(entry)
+            elif any(term in title_l or term in entry.url_lower for term in text_terms):
+                if len(b1) < limit:
+                    b1.append(entry)
+            elif len(b2) < limit:
+                b2.append(entry)
 
         return {"count": total, "results": [e.to_dict() for e in (b0 + b1 + b2)[:limit]]}
 
@@ -610,21 +593,11 @@ class _BookmarkIndex:
         candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
 
         tag_counts: Dict[str, int] = {}
-        if not text_terms:
-            for entry in candidates:
-                for tag in entry.tag_names:
-                    tag_counts[tag] = tag_counts.get(tag, 0) + 1
-        elif len(text_terms) == 1:
-            t0 = text_terms[0]
-            for entry in candidates:
-                if t0 in entry.title_lower or t0 in entry.url_lower or t0 in entry.extra_lower:
-                    for tag in entry.tag_names:
-                        tag_counts[tag] = tag_counts.get(tag, 0) + 1
-        else:
-            for entry in candidates:
-                if all(entry.matches_term(term) for term in text_terms):
-                    for tag in entry.tag_names:
-                        tag_counts[tag] = tag_counts.get(tag, 0) + 1
+        for entry in candidates:
+            if text_terms and not all(entry.matches_term(term) for term in text_terms):
+                continue
+            for tag in entry.tag_names:
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
         return tag_counts
 
     def get_tags(self) -> List[str]:
@@ -638,9 +611,130 @@ class _BookmarkIndex:
         return hit.to_dict() if hit is not None else None
 
 
+class _FaviconManager:
+    """Download, deduplicate, and cache bookmark favicons with TTL and size cap."""
+
+    def __init__(self, ttl: float = 300.0, max_size: int = 512) -> None:
+        self.ttl = ttl
+        self.max_size = max_size
+        self._cache: Dict[str, tuple[float, Optional[WoxImage]]] = {}
+        self._downloads: Dict[str, asyncio.Task[Optional[WoxImage]]] = {}
+        self.refreshes: set[asyncio.Task[None]] = set()
+
+    def clear(self) -> None:
+        self._cache.clear()
+        for task in self._downloads.values():
+            task.cancel()
+        self._downloads.clear()
+
+    def prepare(self, results: List[Result], publication: _QueryPublication) -> None:
+        # URL icons are internal markers until replaced with cached data or the
+        # Linkding SVG. Never delegate the fallback to Wox's generic placeholder.
+        now = time.time()
+        for result in results:
+            preview_data = (
+                WoxPreviewListData.from_json(json.loads(result.preview.preview_data))
+                if result.preview.preview_type == WoxPreviewType.LIST
+                else None
+            )
+            icons = [result.icon]
+            if preview_data:
+                icons.extend(item.icon for item in preview_data.items if item.icon)
+            pending: List[tuple[WoxImage, str]] = []
+            preview_changed = False
+            for icon in icons:
+                if icon.image_type != WoxImageType.URL:
+                    continue
+                url = icon.image_data
+                cached = self._cache.get(url)
+                fresh = cached is not None and now - cached[0] < self.ttl
+                replacement = cached[1] if fresh and cached else None
+                replacement = replacement or WoxImage.new_svg(LINKDING_ICON_SVG)
+                icon.image_type, icon.image_data = replacement.image_type, replacement.image_data
+                if icon is not result.icon:
+                    preview_changed = True
+                if not fresh:
+                    pending.append((icon, url))
+            if preview_data and preview_changed:
+                result.preview.preview_data = preview_data.to_json()
+            if pending and publication.active:
+                task = asyncio.create_task(
+                    self._refresh(result, preview_data, pending, publication)
+                )
+                self.refreshes.add(task)
+                task.add_done_callback(self.refreshes.discard)
+
+    async def _refresh(
+        self, result: Result, preview_data: Optional[WoxPreviewListData],
+        pending: List[tuple[WoxImage, str]], publication: _QueryPublication,
+    ) -> None:
+        images = await asyncio.gather(*(self._get(url) for _, url in pending))
+
+        def make_update() -> Optional[UpdatableResult]:
+            changed = False
+            for (icon, _), image in zip(pending, images):
+                if image:
+                    icon.image_type, icon.image_data = image.image_type, image.image_data
+                    changed = True
+            if not changed:
+                return None
+            if preview_data:
+                result.preview.preview_data = preview_data.to_json()
+            return UpdatableResult(
+                id=result.id,
+                icon=result.icon if any(icon is result.icon for icon, _ in pending) else None,
+                preview=result.preview if preview_data else None,
+            )
+
+        await publication.publish_icons(make_update)
+
+    async def _get(self, url: str) -> Optional[WoxImage]:
+        cached = self._cache.get(url)
+        if cached and time.time() - cached[0] < self.ttl:
+            return cached[1]
+        task = self._downloads.get(url)
+        if task is None:
+            task = asyncio.create_task(self._download(url))
+            self._downloads[url] = task
+        return await asyncio.shield(task)
+
+    def _put_cache(self, url: str, image: Optional[WoxImage]) -> None:
+        self._cache.pop(url, None)
+        self._cache[url] = (time.time(), image)
+        while len(self._cache) > self.max_size:
+            self._cache.pop(next(iter(self._cache)))
+
+    async def _download(self, url: str) -> Optional[WoxImage]:
+        try:
+            image = await asyncio.to_thread(self._fetch_http, url)
+            self._put_cache(url, image)
+            return image
+        finally:
+            if self._downloads.get(url) is asyncio.current_task():
+                self._downloads.pop(url, None)
+
+    @staticmethod
+    def _fetch_http(url: str) -> Optional[WoxImage]:
+        # Favicons are static resources, not API calls. In particular, never send
+        # the API token to a favicon URL or its redirects.
+        request = urllib.request.Request(url, headers={"Accept": "image/*", "User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                data = response.read()
+                mime = response.headers.get_content_type()
+            if not data or not mime.startswith("image/"):
+                return None
+            if mime == "image/svg+xml":
+                return WoxImage.new_svg(data.decode("utf-8"))
+            encoded = base64.b64encode(data).decode("ascii")
+            return WoxImage.new_base64(f"data:{mime};base64,{encoded}")
+        except (OSError, ValueError, http.client.HTTPException):
+            return None
+
+
 class LinkdingPlugin(Plugin):
     def __init__(self, *, auto_sync: bool = True) -> None:
-        self.api: Optional[PublicAPI] = None
+        self.api: PublicAPI
         self.linkding_url: str = ""
         self.api_token: str = ""
         self.max_results: int = 20
@@ -658,11 +752,9 @@ class LinkdingPlugin(Plugin):
         self._bookmark_cache: Dict[tuple[str, int], tuple[float, Dict[str, Any]]] = {}
         self._bookmark_cache_version = 0
         self.BOOKMARK_CACHE_TTL: float = 30.0
+        self.BOOKMARK_CACHE_MAX_SIZE: int = 128
         self._publication: Optional[_QueryPublication] = None
-        self._favicon_cache: Dict[str, tuple[float, Optional[WoxImage]]] = {}
-        self._favicon_downloads: Dict[str, asyncio.Task[Optional[WoxImage]]] = {}
-        self._favicon_refreshes: set[asyncio.Task[None]] = set()
-        self.FAVICON_CACHE_TTL = 300.0
+        self._favicons: _FaviconManager = _FaviconManager()
 
     TOOLBAR_MSG_ID = "linkding:status"
 
@@ -672,9 +764,11 @@ class LinkdingPlugin(Plugin):
         data: Optional[bytes] = None,
         method: Optional[str] = None,
         content_type: Optional[str] = None,
+        api_token: Optional[str] = None,
     ) -> urllib.request.Request:
+        token = self.api_token if api_token is None else api_token
         headers = {
-            "Authorization": f"Token {self.api_token}",
+            "Authorization": f"Token {token}",
             "Accept": "application/json",
             "Accept-Encoding": "gzip",
             "User-Agent": USER_AGENT,
@@ -685,22 +779,31 @@ class LinkdingPlugin(Plugin):
             return urllib.request.Request(url, data=data, headers=headers, method=method)
         return urllib.request.Request(url, data=data, headers=headers)
 
+    @staticmethod
+    def _parse_max_results(raw_value: Optional[str]) -> int:
+        if raw_value and raw_value.strip().isdigit():
+            parsed = int(raw_value.strip())
+            if parsed > 0:
+                return parsed
+        return 20
+
+    def _apply_setting(self, key: str, value: Optional[str]) -> None:
+        if key == "linkding_url":
+            self.linkding_url = value.strip().rstrip("/") if value else ""
+        elif key == "api_token":
+            self.api_token = value.strip() if value else ""
+        elif key == "max_results":
+            self.max_results = self._parse_max_results(value)
+
     async def init(self, ctx: Context, params: PluginInitParams) -> None:
         self.api = params.api
         await self.api.on_setting_changed(ctx, self._on_setting_changed)
-        if hasattr(self.api, "on_leave_plugin_query"):
-            await self.api.on_leave_plugin_query(ctx, self._on_leave_plugin_query)
+        await self.api.on_leave_plugin_query(ctx, self._on_leave_plugin_query)
 
-        raw_url = await self.api.get_setting(ctx, "linkding_url")
-        self.linkding_url = raw_url.strip().rstrip("/") if raw_url else ""
+        for key in ("linkding_url", "api_token", "max_results"):
+            self._apply_setting(key, await self.api.get_setting(ctx, key))
 
-        raw_token = await self.api.get_setting(ctx, "api_token")
-        self.api_token = raw_token.strip() if raw_token else ""
-
-        raw_max = await self.api.get_setting(ctx, "max_results")
-        self.max_results = int(raw_max) if raw_max and raw_max.strip().isdigit() else 20
-
-        if self._auto_sync and self.linkding_url and self.api_token:
+        if self._auto_sync:
             self._schedule_sync()
 
     async def _on_leave_plugin_query(self, ctx: Context) -> None:
@@ -713,17 +816,15 @@ class LinkdingPlugin(Plugin):
         self._publication = None
 
     async def _show_status(self, ctx: Context, text: str) -> None:
-        if self.api and hasattr(self.api, "show_toolbar_msg"):
-            msg = ToolbarMsg(
-                id=self.TOOLBAR_MSG_ID,
-                title=text,
-                icon=WoxImage.new_svg(LINKDING_ICON_SVG),
-            )
-            await self.api.show_toolbar_msg(ctx, msg)
+        msg = ToolbarMsg(
+            id=self.TOOLBAR_MSG_ID,
+            title=text,
+            icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+        )
+        await self.api.show_toolbar_msg(ctx, msg)
 
     async def _clear_status(self, ctx: Context) -> None:
-        if self.api and hasattr(self.api, "clear_toolbar_msg"):
-            await self.api.clear_toolbar_msg(ctx, self.TOOLBAR_MSG_ID)
+        await self.api.clear_toolbar_msg(ctx, self.TOOLBAR_MSG_ID)
 
     def _invalidate_data_caches(self, *, include_tags: bool = True) -> None:
         # In-flight responses also lose permission to populate these caches.
@@ -753,15 +854,14 @@ class LinkdingPlugin(Plugin):
         return task
 
     def _ensure_index_fresh(self) -> None:
-        if not self._auto_sync or not self.linkding_url or not self.api_token:
-            return
-        if self._index.is_stale(time.time(), self.INDEX_SYNC_TTL):
+        if self._auto_sync and self._index.is_stale(time.time(), self.INDEX_SYNC_TTL):
             self._schedule_sync()
 
     async def sync_index(self, *, force_full: bool = False) -> bool:
         if not self.linkding_url or not self.api_token:
             return False
         version = self._index_version
+        token = self.api_token
         now = time.time()
         is_full = force_full or self._index.needs_full_sync(now, self.INDEX_FULL_SYNC_TTL)
 
@@ -774,7 +874,7 @@ class LinkdingPlugin(Plugin):
             base_by_key = self._index.snapshot_by_key()
 
         try:
-            state = await asyncio.to_thread(self._sync_index_worker, start_url, base_by_key)
+            state = await asyncio.to_thread(self._sync_index_worker, start_url, base_by_key, token)
         except Exception:
             return False
 
@@ -789,20 +889,15 @@ class LinkdingPlugin(Plugin):
         return True
 
     def _sync_index_worker(
-        self, start_url: str, base_by_key: Dict[Any, _IndexedBookmark],
+        self, start_url: str, base_by_key: Dict[Any, _IndexedBookmark], api_token: str,
     ) -> tuple[Dict[Any, _IndexedBookmark], List[_IndexedBookmark], Dict[str, List[int]], List[str], Dict[str, _IndexedBookmark], str]:
         next_url: Optional[str] = start_url
-        seen_urls: set[str] = set()
-        while next_url and next_url not in seen_urls:
-            seen_urls.add(next_url)
-            req = self._create_request(next_url)
+        while next_url:
+            req = self._create_request(next_url, api_token=api_token)
             resp_data = self._fetch_json_http(req)
-            results = resp_data.get("results", [])
-            for bm in results:
-                if isinstance(bm, dict):
-                    base_by_key[_BookmarkIndex._bookmark_key(bm)] = _IndexedBookmark(bm)
-            raw_next = resp_data.get("next")
-            next_url = raw_next if isinstance(raw_next, str) and raw_next else None
+            for bm in resp_data.get("results", []):
+                base_by_key[_BookmarkIndex._bookmark_key(bm)] = _IndexedBookmark(bm)
+            next_url = resp_data.get("next") or None
         entries, tag_to_indices, all_tags, by_url, max_modified = _BookmarkIndex.build_state(base_by_key)
         return base_by_key, entries, tag_to_indices, all_tags, by_url, max_modified
 
@@ -812,17 +907,9 @@ class LinkdingPlugin(Plugin):
             self._invalidate_data_caches(include_tags=key != "max_results")
         if key in ("linkding_url", "api_token"):
             self._invalidate_index()
-            self._favicon_cache.clear()
-            for task in self._favicon_downloads.values():
-                task.cancel()
-            self._favicon_downloads.clear()
-        if key == "linkding_url":
-            self.linkding_url = value.strip().rstrip("/") if value else ""
-        elif key == "api_token":
-            self.api_token = value.strip() if value else ""
-        elif key == "max_results":
-            self.max_results = int(value) if value and value.strip().isdigit() else 20
-        if key in ("linkding_url", "api_token") and self._auto_sync and self.linkding_url and self.api_token:
+            self._favicons.clear()
+        self._apply_setting(key, value)
+        if key in ("linkding_url", "api_token") and self._auto_sync:
             self._schedule_sync(force_full=True)
 
     async def query(self, ctx: Context, query: Query) -> QueryResponse:
@@ -830,110 +917,12 @@ class LinkdingPlugin(Plugin):
         publication = _QueryPublication(self.api, ctx)
         self._publication = publication
         response = await self._query(ctx, query, publication)
-        self._prepare_favicons(response.results, publication)
+        self._favicons.prepare(response.results, publication)
         return response
 
     def _bookmark_icon(self, bookmark: Dict[str, Any]) -> WoxImage:
         url = bookmark.get("favicon_url")
         return WoxImage.new_url(url) if url else WoxImage.new_svg(LINKDING_ICON_SVG)
-
-    def _prepare_favicons(
-        self, results: List[Result], publication: _QueryPublication,
-    ) -> None:
-        # URL icons are internal markers until replaced with cached data or the
-        # Linkding SVG. Never delegate the fallback to Wox's generic placeholder.
-        for result in results:
-            preview_data = (
-                WoxPreviewListData.from_json(json.loads(result.preview.preview_data))
-                if result.preview.preview_type == WoxPreviewType.LIST
-                else None
-            )
-            icons = [result.icon]
-            if preview_data:
-                icons.extend(item.icon for item in preview_data.items if item.icon)
-            pending: List[tuple[WoxImage, str]] = []
-            preview_changed = False
-            for icon in icons:
-                if icon.image_type != WoxImageType.URL:
-                    continue
-                url = icon.image_data
-                cached = self._favicon_cache.get(url)
-                fresh = cached is not None and time.time() - cached[0] < self.FAVICON_CACHE_TTL
-                replacement = cached[1] if fresh and cached else None
-                replacement = replacement or WoxImage.new_svg(LINKDING_ICON_SVG)
-                icon.image_type, icon.image_data = replacement.image_type, replacement.image_data
-                if icon is not result.icon:
-                    preview_changed = True
-                if not fresh:
-                    pending.append((icon, url))
-            if preview_data and preview_changed:
-                result.preview.preview_data = preview_data.to_json()
-            if pending and publication.active:
-                task = asyncio.create_task(
-                    self._refresh_favicons(result, preview_data, pending, publication)
-                )
-                self._favicon_refreshes.add(task)
-                task.add_done_callback(self._favicon_refreshes.discard)
-
-    async def _refresh_favicons(
-        self, result: Result, preview_data: Optional[WoxPreviewListData],
-        pending: List[tuple[WoxImage, str]], publication: _QueryPublication,
-    ) -> None:
-        images = await asyncio.gather(*(self._get_favicon(url) for _, url in pending))
-
-        def make_update() -> Optional[UpdatableResult]:
-            changed = False
-            for (icon, _), image in zip(pending, images):
-                if image:
-                    icon.image_type, icon.image_data = image.image_type, image.image_data
-                    changed = True
-            if not changed:
-                return None
-            if preview_data:
-                result.preview.preview_data = preview_data.to_json()
-            return UpdatableResult(
-                id=result.id,
-                icon=result.icon if any(icon is result.icon for icon, _ in pending) else None,
-                preview=result.preview if preview_data else None,
-            )
-
-        await publication.publish_icons(make_update)
-
-    async def _get_favicon(self, url: str) -> Optional[WoxImage]:
-        cached = self._favicon_cache.get(url)
-        if cached and time.time() - cached[0] < self.FAVICON_CACHE_TTL:
-            return cached[1]
-        task = self._favicon_downloads.get(url)
-        if task is None:
-            task = asyncio.create_task(self._download_favicon(url))
-            self._favicon_downloads[url] = task
-        return await asyncio.shield(task)
-
-    async def _download_favicon(self, url: str) -> Optional[WoxImage]:
-        try:
-            image = await asyncio.to_thread(self._fetch_favicon_http, url)
-            self._favicon_cache[url] = (time.time(), image)
-            return image
-        finally:
-            if self._favicon_downloads.get(url) is asyncio.current_task():
-                self._favicon_downloads.pop(url, None)
-
-    def _fetch_favicon_http(self, url: str) -> Optional[WoxImage]:
-        # Favicons are static resources, not API calls. In particular, never send
-        # the API token to a favicon URL or its redirects.
-        request = urllib.request.Request(url, headers={"Accept": "image/*", "User-Agent": USER_AGENT})
-        try:
-            with urllib.request.urlopen(request, timeout=5) as response:
-                data = response.read()
-                mime = response.headers.get_content_type()
-            if not data or not mime.startswith("image/"):
-                return None
-            if mime == "image/svg+xml":
-                return WoxImage.new_svg(data.decode("utf-8"))
-            encoded = base64.b64encode(data).decode("ascii")
-            return WoxImage.new_base64(f"data:{mime};base64,{encoded}")
-        except (OSError, ValueError, http.client.HTTPException):
-            return None
 
     async def _query(self, ctx: Context, query: Query, publication: _QueryPublication) -> QueryResponse:
         is_selection = query.type == QueryType.SELECTION
@@ -969,12 +958,10 @@ class LinkdingPlugin(Plugin):
 
         # Smart pattern recognition (ADR-0002)
         # URLs trigger bookmark creation; # prefixes trigger tag exploration
-        url, _ = self._parse_url_and_tags(search_text)
+        url, tags = self._parse_url_and_tags(search_text)
         if url:
             await self._clear_status(ctx)
-            if is_selection:
-                return await self._handle_url_input(ctx, search_text, is_selection=True)
-            return await self._handle_url_input(ctx, search_text)
+            return await self._handle_url_input(ctx, url, tags, is_selection=is_selection)
 
         if not is_selection:
             tokens = raw_search.split()
@@ -1079,7 +1066,7 @@ class LinkdingPlugin(Plugin):
     ) -> QueryResponse:
         expand = publication.start_selection(
             lambda: self._load_selection_bookmark_result(ctx, query, search_text),
-            lambda result: self._prepare_favicons([result], publication),
+            lambda result: self._favicons.prepare([result], publication),
         )
 
         return QueryResponse(
@@ -1098,7 +1085,7 @@ class LinkdingPlugin(Plugin):
             await self._clear_status(ctx)
             resp_data = await self._load_bookmarks(search_text, self.max_results)
             trigger_keyword = query.trigger_keyword or "ld"
-            if not query.trigger_keyword and self.api:
+            if not query.trigger_keyword:
                 # Resolve in the background so Enter needs no settings read.
                 configured_keywords = json.loads(
                     await self.api.get_setting(ctx, "TriggerKeywords") or "[]"
@@ -1185,14 +1172,16 @@ class LinkdingPlugin(Plugin):
         version = self._bookmark_cache_version
         resp_data = await asyncio.to_thread(self._fetch_json_http, req)
         if version == self._bookmark_cache_version:
+            self._bookmark_cache.pop(cache_key, None)
             self._bookmark_cache[cache_key] = (time.time(), resp_data)
+            while len(self._bookmark_cache) > self.BOOKMARK_CACHE_MAX_SIZE:
+                self._bookmark_cache.pop(next(iter(self._bookmark_cache)))
         return resp_data
 
     def _fetch_json_http(self, req: urllib.request.Request) -> Dict[str, Any]:
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = resp.read()
-            headers = getattr(resp, "headers", None)
-            if headers and headers.get("Content-Encoding") == "gzip":
+            if resp.headers.get("Content-Encoding") == "gzip":
                 data = gzip.decompress(data)
             return json.loads(data.decode("utf-8"))
 
@@ -1217,7 +1206,7 @@ class LinkdingPlugin(Plugin):
         )
 
     async def _translate(self, ctx: Context, key: str, **values: Any) -> str:
-        template = await self.api.get_translation(ctx, key) if self.api else f"i18n:{key}"
+        template = await self.api.get_translation(ctx, key)
         return template.format(**values)
 
     async def _url_preview(
@@ -1237,26 +1226,24 @@ class LinkdingPlugin(Plugin):
 
     def _create_copy_url_action(self, target_url: str):
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
-            if self.api:
-                await self.api.copy(ctx, CopyParams(type=CopyType.TEXT, text=target_url))
+            await self.api.copy(ctx, CopyParams(type=CopyType.TEXT, text=target_url))
 
         return _action
 
     def _create_change_query_action(self, trigger_keyword: str, search_text: str):
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
-            if self.api:
-                await self.api.change_query(
-                    ctx,
-                    ChangeQueryParam(
-                        query_type=QueryType.INPUT,
-                        query_text=f"{trigger_keyword} {search_text}",
-                    ),
-                )
+            await self.api.change_query(
+                ctx,
+                ChangeQueryParam(
+                    query_type=QueryType.INPUT,
+                    query_text=f"{trigger_keyword} {search_text}",
+                ),
+            )
 
         return _action
 
     def _normalize_url(self, token: str) -> Optional[str]:
-        if re.match(r"^https?://", token, re.IGNORECASE):
+        if SCHEME_REGEX.match(token):
             return token
         if LOCALHOST_REGEX.match(token) or token.startswith("127.0.0.1"):
             if IPV4_REGEX.match(token) or LOCALHOST_REGEX.match(token):
@@ -1275,7 +1262,7 @@ class LinkdingPlugin(Plugin):
         if not normalized:
             return "", []
 
-        is_explicit_scheme = bool(re.match(r"^https?://", first, re.IGNORECASE))
+        is_explicit_scheme = bool(SCHEME_REGEX.match(first))
         remaining = parts[1:]
 
         tags: List[str] = []
@@ -1292,12 +1279,9 @@ class LinkdingPlugin(Plugin):
         return normalized, tags
 
     async def _handle_url_input(
-        self, ctx: Context, search_text: str, is_selection: bool = False
+        self, ctx: Context, url: str, tags: List[str], *, is_selection: bool = False
     ) -> QueryResponse:
         layout = QueryLayout(result_preview_width_ratio=0.6) if is_selection else QueryLayout()
-        url, tags = self._parse_url_and_tags(search_text)
-        if not url:
-            return QueryResponse(results=[], layout=layout)
 
         self._ensure_index_fresh()
         if self._index.ready:
@@ -1360,20 +1344,18 @@ class LinkdingPlugin(Plugin):
             try:
                 created = await asyncio.to_thread(self._fetch_json_http, req)
                 self._invalidate_data_caches()
-                if self._index.ready and isinstance(created, dict):
+                if self._index.ready:
                     merged = {
                         **created,
                         "url": created.get("url") or target_url,
                         "tag_names": created.get("tag_names") if created.get("tag_names") is not None else list(tags),
                     }
                     self._index.upsert_local(merged)
-                if self.api:
-                    msg = await self.api.get_translation(ctx, "notify_bookmark_created")
-                    await self.api.notify(ctx, f"{msg}: {target_url}")
+                msg = await self.api.get_translation(ctx, "notify_bookmark_created")
+                await self.api.notify(ctx, f"{msg}: {target_url}")
             except Exception as e:
-                if self.api:
-                    msg = await self.api.get_translation(ctx, "notify_bookmark_failed")
-                    await self.api.notify(ctx, f"{msg}: {e}")
+                msg = await self.api.get_translation(ctx, "notify_bookmark_failed")
+                await self.api.notify(ctx, f"{msg}: {e}")
 
         return _action
 
@@ -1390,8 +1372,7 @@ class LinkdingPlugin(Plugin):
         req = self._create_request(req_url)
         version = self._tag_cache_version
         resp_data = await asyncio.to_thread(self._fetch_json_http, req)
-        raw_tags = resp_data.get("results", [])
-        tags = [t["name"] for t in raw_tags if isinstance(t, dict) and "name" in t]
+        tags = [t["name"] for t in resp_data.get("results", [])]
         if version == self._tag_cache_version:
             self._tag_cache = tags
             self._tag_cache_time = now
@@ -1399,9 +1380,6 @@ class LinkdingPlugin(Plugin):
 
     async def _get_cooccurring_tags(self, ctx: Context, raw_prefix: str) -> Dict[str, int]:
         prefix_query = raw_prefix.strip()
-        if not prefix_query:
-            return {}
-
         self._ensure_index_fresh()
         if self._index.ready:
             return self._index.cooccurring_tags(prefix_query)
@@ -1516,15 +1494,13 @@ class LinkdingPlugin(Plugin):
 
     def _create_select_tag_action(self, tag: str, trigger_keyword: str, raw_prefix: str = ""):
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
-            if self.api:
-                kw = trigger_keyword or "ld"
-                await self.api.change_query(
-                    ctx,
-                    ChangeQueryParam(
-                        query_type=QueryType.INPUT,
-                        query_text=f"{kw} {raw_prefix}#{tag} ",
-                    ),
-                )
+            await self.api.change_query(
+                ctx,
+                ChangeQueryParam(
+                    query_type=QueryType.INPUT,
+                    query_text=f"{trigger_keyword} {raw_prefix}#{tag} ",
+                ),
+            )
 
         return _action
 
