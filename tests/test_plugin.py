@@ -4359,6 +4359,408 @@ class TestWox252Features(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err_res.error.code, "NOT_CONFIGURED")
 
 
+class TestWox252MediumPriorityFeatures(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import importlib.util
+        import sys
+
+        plugin_file = Path(__file__).resolve().parent.parent / "Wox.Plugin.Linkding.py"
+        spec = importlib.util.spec_from_file_location("linkding_plugin", plugin_file)
+        self.mod = importlib.util.module_from_spec(spec)
+        sys.modules["linkding_plugin"] = self.mod
+        spec.loader.exec_module(self.mod)
+        self.ctx = Context()
+        self.mock_api = MockPublicAPI({
+            "linkding_url": "https://linkding.example.com",
+            "api_token": "secret-token-123",
+            "max_results": "20",
+        })
+
+    @staticmethod
+    def _mock_json_response(payload):
+        from unittest.mock import MagicMock
+
+        raw = json.dumps(payload).encode("utf-8")
+        resp = MagicMock()
+        resp.read.return_value = raw
+        resp.headers.get.return_value = None
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = lambda s, *args: None
+        return resp
+
+    @staticmethod
+    def _make_query(search: str, *, refinements: dict[str, str] | None = None, query_type: QueryType = QueryType.INPUT) -> Query:
+        return Query(
+            id="q_test",
+            type=query_type,
+            raw_query=f"ld {search}" if search else "ld",
+            selection=Selection(),
+            env=QueryEnv(),
+            trigger_keyword="ld",
+            command="",
+            search=search,
+            refinements=refinements or {},
+        )
+
+    def test_metadata_widgets_and_i18n_complete(self):
+        plugin_file = Path(__file__).resolve().parent.parent / "Wox.Plugin.Linkding.py"
+        meta = extract_header_metadata(plugin_file)
+        self.assertEqual(meta["Version"], "1.4.0")
+
+        widgets = meta.get("Widgets")
+        self.assertIsInstance(widgets, list)
+        self.assertEqual(len(widgets), 1)
+        widget = widgets[0]
+        self.assertEqual(widget["Id"], "bookmarks-list")
+        self.assertEqual(widget["Template"], "list")
+        self.assertEqual(widget["RefreshIntervalSeconds"], 300)
+        setting_keys = [s["Value"]["Key"] for s in widget["SettingDefinitions"]]
+        self.assertEqual(setting_keys, ["title", "filter_query", "status", "max_items"])
+
+        en = meta["I18n"]["en_US"]
+        zh = meta["I18n"]["zh_CN"]
+        self.assertEqual(set(en.keys()), set(zh.keys()))
+        for key in (
+            "refinement_status_title",
+            "refinement_status_all",
+            "refinement_status_unread",
+            "refinement_status_archived",
+            "refinement_sort_title",
+            "refinement_sort_relevance",
+            "refinement_sort_newest",
+            "refinement_sort_oldest",
+            "refinement_sort_title_asc",
+            "widget_bookmarks_name",
+            "widget_setting_title_label",
+            "widget_setting_filter_label",
+            "widget_setting_status_label",
+            "widget_setting_max_items_label",
+            "widget_empty_unconfigured_title",
+            "widget_empty_no_bookmarks_title",
+        ):
+            self.assertIn(key, en)
+            self.assertIn(key, zh)
+
+    async def test_action_panel_icons_are_theme_adaptive_monochrome(self):
+        from unittest.mock import patch
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        # 1. Bookmark search result actions
+        bm_payload = {
+            "count": 1,
+            "results": [{"id": 1, "url": "https://example.com", "title": "Example", "tag_names": ["dev"]}],
+        }
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response(bm_payload)):
+            res = await plugin.query(self.ctx, self._make_query("example"))
+        self.assertEqual(len(res.results), 1)
+        for action in res.results[0].actions:
+            self.assertEqual(action.icon.image_type, WoxImageType.SVG)
+            self.assertIn("var(--wox-theme-icon-color)", action.icon.image_data)
+            self.assertNotIn("#5856e0", action.icon.image_data)
+        # Copy action has distinct icon from Open action
+        self.assertNotEqual(res.results[0].actions[0].icon.image_data, res.results[0].actions[1].icon.image_data)
+        # Result-row fallback icon stays Linkding logo
+        self.assertIn("#5856e0", res.results[0].icon.image_data)
+
+        # 2. Empty bookmark search result action
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response({"count": 0, "results": []})):
+            empty_res = await plugin.query(self.ctx, self._make_query("missing"))
+        self.assertIn("var(--wox-theme-icon-color)", empty_res.results[0].actions[0].icon.image_data)
+
+        # 3. URL save result actions
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response({"bookmark": None})):
+            save_res = await plugin.query(self.ctx, self._make_query("https://new.example.com #dev"))
+        for action in save_res.results[0].actions:
+            self.assertIn("var(--wox-theme-icon-color)", action.icon.image_data)
+
+        # 4. Tag browse result action
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response({"results": [{"name": "dev"}]})):
+            tag_res = await plugin.query(self.ctx, self._make_query("#"))
+        self.assertIn("var(--wox-theme-icon-color)", tag_res.results[0].actions[0].icon.image_data)
+
+    async def test_refinements_visibility_and_local_index_filter_sort(self):
+        import tempfile
+        from unittest.mock import patch
+
+        bookmarks = [
+            {
+                "id": 1,
+                "url": "https://zeta.example.com",
+                "title": "Zeta Guide",
+                "tag_names": ["dev"],
+                "unread": False,
+                "date_added": "2026-01-01T00:00:00Z",
+                "date_modified": "2026-01-01T00:00:00Z",
+            },
+            {
+                "id": 2,
+                "url": "https://alpha.example.com",
+                "title": "Alpha Notes",
+                "tag_names": ["dev"],
+                "unread": True,
+                "date_added": "2026-03-01T00:00:00Z",
+                "date_modified": "2026-03-01T00:00:00Z",
+            },
+            {
+                "id": 3,
+                "url": "https://beta.example.com",
+                "title": "Beta Read",
+                "tag_names": ["reading"],
+                "unread": True,
+                "date_added": "2026-02-01T00:00:00Z",
+                "date_modified": "2026-02-01T00:00:00Z",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.mock_api.cache_folder = tmp_dir
+            plugin = self.mod.LinkdingPlugin(auto_sync=True)
+            with patch(
+                "urllib.request.urlopen",
+                return_value=self._mock_json_response({"count": 3, "next": None, "results": bookmarks}),
+            ):
+                await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+                self.assertTrue(await plugin.wait_for_sync())
+
+            # Empty input with defaults -> prompt:empty + refinements
+            empty_resp = await plugin.query(self.ctx, self._make_query(""))
+            self.assertEqual([r.id for r in empty_resp.results], ["prompt:empty"])
+            self.assertEqual([r.id for r in empty_resp.refinements], ["status", "sort"])
+            for ref in empty_resp.refinements:
+                self.assertTrue(ref.hotkey)
+
+            # Empty input with status=unread -> lists unread bookmarks directly from local index
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Should use local index")):
+                unread_resp = await plugin.query(self.ctx, self._make_query("", refinements={"status": "unread"}))
+                self.assertEqual([r.id for r in unread_resp.results], ["bookmark:2", "bookmark:3"])
+
+                # Sort oldest
+                oldest_resp = await plugin.query(
+                    self.ctx, self._make_query("", refinements={"status": "unread", "sort": "oldest"})
+                )
+                self.assertEqual([r.id for r in oldest_resp.results], ["bookmark:3", "bookmark:2"])
+
+                # Sort title A-Z on all bookmarks
+                title_resp = await plugin.query(self.ctx, self._make_query("", refinements={"sort": "title"}))
+                self.assertEqual([r.id for r in title_resp.results], ["bookmark:2", "bookmark:3", "bookmark:1"])
+
+                # Tag browsing and URL save omit refinements
+                tag_resp = await plugin.query(self.ctx, self._make_query("#"))
+                self.assertEqual(tag_resp.refinements, [])
+                url_resp = await plugin.query(self.ctx, self._make_query("https://new.example.com"))
+                self.assertEqual(url_resp.refinements, [])
+
+            # Reload from v2 disk cache preserves unread flag
+            plugin2 = self.mod.LinkdingPlugin(auto_sync=False)
+            await plugin2.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Should use loaded v2 disk cache")):
+                unread_reloaded = await plugin2.query(
+                    self.ctx, self._make_query("", refinements={"status": "unread"})
+                )
+            self.assertEqual([r.id for r in unread_reloaded.results], ["bookmark:2", "bookmark:3"])
+
+    async def test_refinements_remote_fallback_unread_archived_and_sort(self):
+        from unittest.mock import patch
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        called_urls = []
+
+        def fake_urlopen(req, timeout=10):
+            called_urls.append(req.full_url)
+            if "/api/bookmarks/archived/" in req.full_url:
+                return self._mock_json_response({
+                    "count": 2,
+                    "results": [
+                        {"id": 20, "url": "https://b.test", "title": "Beta", "date_added": "2026-02-01T00:00:00Z"},
+                        {"id": 10, "url": "https://a.test", "title": "Alpha", "date_added": "2026-01-01T00:00:00Z"},
+                    ],
+                })
+            return self._mock_json_response({
+                "count": 1,
+                "results": [
+                    {"id": 30, "url": "https://u.test", "title": "Unread Item", "date_added": "2026-03-01T00:00:00Z"},
+                ],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            # Unread remote query appends !unread
+            unread_res = await plugin.query(self.ctx, self._make_query("python", refinements={"status": "unread"}))
+            self.assertEqual([r.id for r in unread_res.results], ["bookmark:30"])
+            self.assertIn("python%20%21unread", called_urls[-1])
+
+            # Archived remote query hits /api/bookmarks/archived/ and sorts by title
+            arch_res = await plugin.query(
+                self.ctx, self._make_query("doc", refinements={"status": "archived", "sort": "title"})
+            )
+            self.assertEqual([r.id for r in arch_res.results], ["bookmark:10", "bookmark:20"])
+            self.assertIn("/api/bookmarks/archived/", called_urls[-1])
+
+            # Changing sort to newest reuses cached archived response without extra HTTP call
+            calls_before = len(called_urls)
+            arch_newest = await plugin.query(
+                self.ctx, self._make_query("doc", refinements={"status": "archived", "sort": "newest"})
+            )
+            self.assertEqual(len(called_urls), calls_before)
+            self.assertEqual([r.id for r in arch_newest.results], ["bookmark:20", "bookmark:10"])
+
+    async def test_homepage_widget_snapshots_and_actions(self):
+        from unittest.mock import patch
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        called_urls = []
+
+        def fake_urlopen(req, timeout=10):
+            called_urls.append(req.full_url)
+            if "/api/bookmarks/archived/" in req.full_url:
+                return self._mock_json_response({"count": 0, "results": []})
+            return self._mock_json_response({
+                "count": 2,
+                "results": [
+                    {
+                        "id": 101,
+                        "url": "https://docs.python.org",
+                        "title": "Python Docs",
+                        "tag_names": ["python", "docs", "reference"],
+                    },
+                    {
+                        "id": 102,
+                        "url": "https://woxlauncher.com",
+                        "title": "Wox",
+                        "tag_names": ["launcher"],
+                    },
+                ],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = await plugin.get_widget_snapshots(
+                self.ctx,
+                {
+                    "Reason": "open",
+                    "Instances": [
+                        {
+                            "InstanceId": "inst-1",
+                            "WidgetId": "bookmarks-list",
+                            "Settings": {"filter_query": "#python", "status": "all", "max_items": "5"},
+                        },
+                        {
+                            "InstanceId": "inst-1-dup",
+                            "WidgetId": "bookmarks-list",
+                            "Settings": {"title": "My Python", "filter_query": "#python", "status": "all", "max_items": "5"},
+                        },
+                        {
+                            "InstanceId": "inst-archived",
+                            "WidgetId": "bookmarks-list",
+                            "Settings": {"status": "archived", "max_items": "3"},
+                        },
+                    ],
+                },
+            )
+
+        # Deduplicated identical query inputs across inst-1 and inst-1-dup -> only 2 HTTP calls total
+        self.assertEqual(len(called_urls), 2)
+        snapshots = {s["InstanceId"]: s for s in res["Snapshots"]}
+        self.assertEqual(set(snapshots.keys()), {"inst-1", "inst-1-dup", "inst-archived"})
+
+        s1 = snapshots["inst-1"]
+        self.assertEqual(s1["Title"], "Linkding · #python")
+        self.assertEqual(len(s1["Items"]), 2)
+        self.assertEqual(s1["Items"][0]["Title"], "Python Docs")
+        self.assertEqual(s1["Items"][0]["Accessory"], "#python #docs")
+        self.assertEqual(s1["Items"][0]["ActionId"], "open:https://docs.python.org")
+        action_ids = {a["Id"] for a in s1["Actions"]}
+        self.assertIn("open:https://docs.python.org", action_ids)
+        self.assertIn(s1["CardActionIds"][0], action_ids)
+
+        s_dup = snapshots["inst-1-dup"]
+        self.assertEqual(s_dup["Title"], "My Python")
+
+        s_arch = snapshots["inst-archived"]
+        self.assertEqual(s_arch["EmptyState"]["Title"], "i18n:widget_empty_no_bookmarks_title")
+        self.assertTrue(s_arch["CardActionIds"])
+
+        # run_widget_action opens URL
+        with patch("webbrowser.open") as mock_open:
+            act_ok = await plugin.run_widget_action(
+                self.ctx,
+                {
+                    "InstanceId": "inst-1",
+                    "WidgetId": "bookmarks-list",
+                    "Settings": {},
+                    "ActionId": "open:https://docs.python.org",
+                },
+            )
+            self.assertTrue(act_ok["Success"])
+            mock_open.assert_called_once_with("https://docs.python.org")
+
+            act_bad = await plugin.run_widget_action(
+                self.ctx,
+                {
+                    "InstanceId": "inst-1",
+                    "WidgetId": "bookmarks-list",
+                    "Settings": {},
+                    "ActionId": "unknown:123",
+                },
+            )
+            self.assertFalse(act_bad["Success"])
+
+        # Unconfigured state returns EmptyState without HTTP calls
+        await self.mock_api.setting_changed_callbacks[0](self.ctx, "api_token", "")
+        with patch("urllib.request.urlopen", side_effect=AssertionError("Should not call HTTP when unconfigured")):
+            unconf = await plugin.get_widget_snapshots(
+                self.ctx,
+                {
+                    "Reason": "open",
+                    "Instances": [{"InstanceId": "inst-unconf", "WidgetId": "bookmarks-list", "Settings": {}}],
+                },
+            )
+        self.assertEqual(unconf["Snapshots"][0]["EmptyState"]["Title"], "i18n:widget_empty_unconfigured_title")
+
+    async def test_restore_tag_and_wildcard_tag_browse_resolve_configured_trigger_keyword(self):
+        from unittest.mock import patch
+
+        self.mock_api.settings["TriggerKeywords"] = '["*", "bm"]'
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        # Restored tag uses configured non-wildcard trigger keyword ("bm")
+        restored = await plugin.restore_query_result(
+            self.ctx,
+            RestoreQueryResultRequest(
+                identity_key="tag:python",
+                data={"kind": "tag", "tag": "python"},
+                title="#python",
+                sub_title="",
+                icon=WoxImage.new_svg(self.mod.LINKDING_ICON_SVG),
+                env=QueryEnv(),
+            ),
+        )
+        self.assertIsNotNone(restored)
+        await restored.actions[0].action(self.ctx, None)
+        self.assertEqual(self.mock_api.changed_queries[-1].query_text, "bm #python ")
+
+        # Tag browsing triggered via wildcard ("*") also resolves to configured "bm"
+        wildcard_query = Query(
+            id="q_wild",
+            type=QueryType.INPUT,
+            raw_query="#py",
+            selection=Selection(),
+            env=QueryEnv(),
+            trigger_keyword="*",
+            command="",
+            search="#py",
+        )
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response({"results": [{"name": "python"}]})):
+            tag_res = await plugin.query(self.ctx, wildcard_query)
+        await tag_res.results[0].actions[0].action(self.ctx, None)
+        self.assertEqual(self.mock_api.changed_queries[-1].query_text, "bm #python ")
+
+
 if __name__ == "__main__":
     unittest.main()
 

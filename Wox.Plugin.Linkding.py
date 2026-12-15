@@ -71,7 +71,29 @@
 #       "notify_bookmark_exists": "Bookmark already exists",
 #       "tool_search_bookmarks_desc": "Search bookmarks in Linkding by keywords or #tags",
 #       "tool_list_tags_desc": "List bookmark tags in Linkding, optionally filtered by prefix",
-#       "tool_save_bookmark_desc": "Save a URL to Linkding with optional title and tags (merges tags if URL already exists)"
+#       "tool_save_bookmark_desc": "Save a URL to Linkding with optional title and tags (merges tags if URL already exists)",
+#       "refinement_status_title": "Status",
+#       "refinement_status_all": "All",
+#       "refinement_status_unread": "Unread",
+#       "refinement_status_archived": "Archived",
+#       "refinement_sort_title": "Sort",
+#       "refinement_sort_relevance": "Default",
+#       "refinement_sort_newest": "Newest",
+#       "refinement_sort_oldest": "Oldest",
+#       "refinement_sort_title_asc": "Title A-Z",
+#       "widget_bookmarks_name": "Linkding Bookmarks",
+#       "widget_setting_title_label": "Card Title",
+#       "widget_setting_title_tooltip": "Optional custom title (auto-generated when empty)",
+#       "widget_setting_filter_label": "Filter Query",
+#       "widget_setting_filter_tooltip": "Optional keywords or #tags (e.g. #dev python)",
+#       "widget_setting_status_label": "Status",
+#       "widget_setting_status_tooltip": "Filter bookmarks by status",
+#       "widget_setting_max_items_label": "Max Items",
+#       "widget_setting_max_items_tooltip": "Maximum bookmarks to display (1-20, default: 5)",
+#       "widget_empty_unconfigured_title": "Linkding Not Configured",
+#       "widget_empty_unconfigured_sub": "Configure Linkding URL and API token in plugin settings",
+#       "widget_empty_no_bookmarks_title": "No Bookmarks",
+#       "widget_empty_no_bookmarks_sub": "No bookmarks match the current filter"
 #     },
 #     "zh_CN": {
 #       "plugin_name": "Linkding",
@@ -129,7 +151,29 @@
 #       "notify_bookmark_exists": "书签已存在",
 #       "tool_search_bookmarks_desc": "按关键词或 #标签 搜索 Linkding 中的书签",
 #       "tool_list_tags_desc": "列出 Linkding 中的书签标签，支持按前缀过滤",
-#       "tool_save_bookmark_desc": "将 URL 保存到 Linkding，支持可选标题和标签（若已存在则合并标签）"
+#       "tool_save_bookmark_desc": "将 URL 保存到 Linkding，支持可选标题和标签（若已存在则合并标签）",
+#       "refinement_status_title": "状态",
+#       "refinement_status_all": "全部",
+#       "refinement_status_unread": "未读",
+#       "refinement_status_archived": "已归档",
+#       "refinement_sort_title": "排序",
+#       "refinement_sort_relevance": "默认",
+#       "refinement_sort_newest": "最新添加",
+#       "refinement_sort_oldest": "最早添加",
+#       "refinement_sort_title_asc": "标题 A-Z",
+#       "widget_bookmarks_name": "Linkding 书签",
+#       "widget_setting_title_label": "卡片标题",
+#       "widget_setting_title_tooltip": "可选自定义标题（留空则自动生成）",
+#       "widget_setting_filter_label": "筛选条件",
+#       "widget_setting_filter_tooltip": "可选关键词或 #标签（如 #dev python）",
+#       "widget_setting_status_label": "书签状态",
+#       "widget_setting_status_tooltip": "按书签状态筛选",
+#       "widget_setting_max_items_label": "显示条数",
+#       "widget_setting_max_items_tooltip": "最多显示的书签条数（1-20，默认：5）",
+#       "widget_empty_unconfigured_title": "尚未配置 Linkding",
+#       "widget_empty_unconfigured_sub": "请在插件设置中配置 Linkding 地址和 API Token",
+#       "widget_empty_no_bookmarks_title": "暂无书签",
+#       "widget_empty_no_bookmarks_sub": "当前筛选条件下没有匹配的书签"
 #     }
 #   },
 #   "SettingDefinitions": [
@@ -210,7 +254,73 @@
 #     ],
 #     "QueryWithoutCommand": [],
 #     "QueryWithCommand": {}
-#   }
+#   },
+#   "Widgets": [
+#     {
+#       "Id": "bookmarks-list",
+#       "Name": "i18n:widget_bookmarks_name",
+#       "Template": "list",
+#       "Title": "i18n:widget_bookmarks_name",
+#       "RefreshIntervalSeconds": 300,
+#       "SettingDefinitions": [
+#         {
+#           "Type": "textbox",
+#           "Value": {
+#             "Key": "title",
+#             "Label": "i18n:widget_setting_title_label",
+#             "DefaultValue": "",
+#             "Tooltip": "i18n:widget_setting_title_tooltip"
+#           },
+#           "IsPlatformSpecific": false
+#         },
+#         {
+#           "Type": "textbox",
+#           "Value": {
+#             "Key": "filter_query",
+#             "Label": "i18n:widget_setting_filter_label",
+#             "DefaultValue": "",
+#             "Tooltip": "i18n:widget_setting_filter_tooltip"
+#           },
+#           "IsPlatformSpecific": false
+#         },
+#         {
+#           "Type": "select",
+#           "Value": {
+#             "Key": "status",
+#             "Label": "i18n:widget_setting_status_label",
+#             "DefaultValue": "all",
+#             "Tooltip": "i18n:widget_setting_status_tooltip",
+#             "IsMulti": false,
+#             "Options": [
+#               { "Label": "i18n:refinement_status_all", "Value": "all" },
+#               { "Label": "i18n:refinement_status_unread", "Value": "unread" },
+#               { "Label": "i18n:refinement_status_archived", "Value": "archived" }
+#             ]
+#           },
+#           "IsPlatformSpecific": false
+#         },
+#         {
+#           "Type": "textbox",
+#           "Value": {
+#             "Key": "max_items",
+#             "Label": "i18n:widget_setting_max_items_label",
+#             "DefaultValue": "5",
+#             "Tooltip": "i18n:widget_setting_max_items_tooltip",
+#             "Validators": [
+#               {
+#                 "Type": "is_number",
+#                 "Value": {
+#                   "IsInteger": true,
+#                   "IsFloat": false
+#                 }
+#               }
+#             ]
+#           },
+#           "IsPlatformSpecific": false
+#         }
+#       ]
+#     }
+#   ]
 # }
 
 """
@@ -254,6 +364,9 @@ from wox_plugin import (
     PublicAPI,
     Query,
     QueryLayout,
+    QueryRefinement,
+    QueryRefinementOption,
+    QueryRefinementType,
     QueryResponse,
     QueryResultPayload,
     QueryResultRestore,
@@ -299,6 +412,14 @@ LINKDING_ICON_SVG = (
 )
 
 USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wox.Plugin.Linkding/1.4.0"
+
+REFINEMENT_STATUS_VALUES = ("all", "unread", "archived")
+REFINEMENT_SORT_VALUES = ("relevance", "newest", "oldest", "title")
+
+
+def _refinement_hotkey(key: str) -> str:
+    modifier = "cmd" if sys.platform == "darwin" else "ctrl"
+    return f"{modifier}+shift+{key}"
 
 _logger = logging.getLogger(__name__)
 _ActionCallback = Callable[[Context, ActionContext], Awaitable[None]]
@@ -451,6 +572,13 @@ ACTION_ADD_SVG = (
     'fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="2" '
     'stroke-linecap="round" stroke-linejoin="round">'
     '<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>'
+)
+ACTION_COPY_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" '
+    'fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="2" '
+    'stroke-linecap="round" stroke-linejoin="round">'
+    '<rect x="8" y="8" width="12" height="12" rx="2"/>'
+    '<path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>'
 )
 
 
@@ -664,6 +792,7 @@ class _IndexedBookmark:
         "tag_names",
         "date_added",
         "date_modified",
+        "unread",
         "title_lower",
         "url_lower",
         "extra_lower",
@@ -678,6 +807,7 @@ class _IndexedBookmark:
         self.tag_names: tuple[str, ...] = tuple(sys.intern(t) for t in raw_tags if t)
         self.date_added: str = bookmark.get("date_added") or ""
         self.date_modified: str = bookmark.get("date_modified") or ""
+        self.unread: bool = bool(bookmark.get("unread", False))
         self.title_lower: str = self.title.lower()
         self.url_lower: str = self.url.lower()
         desc = bookmark.get("description") or bookmark.get("website_description") or ""
@@ -706,6 +836,8 @@ class _IndexedBookmark:
             data["date_added"] = self.date_added
         if self.date_modified:
             data["date_modified"] = self.date_modified
+        if self.unread:
+            data["unread"] = True
         if self.extra_lower:
             data["extra_lower"] = self.extra_lower
         return data
@@ -721,6 +853,7 @@ class _IndexedBookmark:
         obj.tag_names = tuple(sys.intern(t) for t in raw_tags if t)
         obj.date_added = data.get("date_added") or ""
         obj.date_modified = data.get("date_modified") or ""
+        obj.unread = bool(data.get("unread", False))
         obj.title_lower = obj.title.lower()
         obj.url_lower = obj.url.lower()
         obj.extra_lower = data.get("extra_lower") or ""
@@ -739,7 +872,7 @@ class _BookmarkStore:
     BOOKMARK_CACHE_MAX_SIZE: int = 128
 
     CACHE_FILENAME: str = "bookmark_index.json"
-    CACHE_SCHEMA_VERSION: int = 1
+    CACHE_SCHEMA_VERSION: int = 2
 
     def __init__(self, *, auto_sync: bool = True) -> None:
         self._auto_sync: bool = auto_sync
@@ -761,7 +894,7 @@ class _BookmarkStore:
         self._tag_cache: list[str] | None = None
         self._tag_cache_time: float = 0.0
         self._tag_cache_version: int = 0
-        self._bookmark_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+        self._bookmark_cache: dict[tuple[str, int, str], tuple[float, dict[str, Any]]] = {}
         self._bookmark_cache_version: int = 0
 
     def set_cache_dir(self, cache_dir: str) -> None:
@@ -912,19 +1045,58 @@ class _BookmarkStore:
             return True
         return any(tok.startswith("!") and len(tok) > 1 for tok in query.split())
 
-    async def search_bookmarks(self, search_text: str, limit: int) -> dict[str, Any]:
+    @staticmethod
+    def _sort_remote_bookmarks(resp_data: dict[str, Any], sort_by: str) -> dict[str, Any]:
+        if sort_by == "relevance":
+            return resp_data
+        raw_results: list[dict[str, Any]] = list(resp_data.get("results", []))
+        if sort_by == "newest":
+            raw_results.sort(key=lambda b: (b.get("date_added") or "", b.get("id") or 0), reverse=True)
+        elif sort_by == "oldest":
+            raw_results.sort(key=lambda b: (b.get("date_added") or "", b.get("id") or 0))
+        elif sort_by == "title":
+            raw_results.sort(
+                key=lambda b: (
+                    (b.get("title") or b.get("website_title") or b.get("url") or "").lower(),
+                    b.get("id") or 0,
+                )
+            )
+        return {**resp_data, "results": raw_results}
+
+    async def search_bookmarks(
+        self,
+        search_text: str,
+        limit: int,
+        *,
+        status: str = "all",
+        sort_by: str = "relevance",
+    ) -> dict[str, Any]:
         search_text = search_text.strip()
         self._ensure_index_fresh()
-        if self._ready and not self._uses_remote_query_syntax(search_text):
-            return self._search_local(search_text, limit)
+        if status != "archived" and self._ready and not self._uses_remote_query_syntax(search_text):
+            return self._search_local(search_text, limit, status=status, sort_by=sort_by)
 
-        cache_key = (search_text, limit)
+        cache_key = (search_text, limit, status)
         cached = self._bookmark_cache.get(cache_key)
         if cached is not None and time.time() - cached[0] < self.BOOKMARK_CACHE_TTL:
-            return cached[1]
+            return self._sort_remote_bookmarks(cached[1], sort_by)
 
-        encoded_q = urllib.parse.quote(search_text)
-        req = self._create_request(f"{self._url}/api/bookmarks/?q={encoded_q}&limit={limit}")
+        if status == "archived":
+            encoded_q = urllib.parse.quote(search_text)
+            endpoint = f"{self._url}/api/bookmarks/archived/?q={encoded_q}&limit={limit}"
+        elif status == "unread":
+            effective_q = (
+                search_text
+                if "!unread" in search_text.lower().split()
+                else f"{search_text} !unread".strip()
+            )
+            encoded_q = urllib.parse.quote(effective_q)
+            endpoint = f"{self._url}/api/bookmarks/?q={encoded_q}&limit={limit}"
+        else:
+            encoded_q = urllib.parse.quote(search_text)
+            endpoint = f"{self._url}/api/bookmarks/?q={encoded_q}&limit={limit}"
+
+        req = self._create_request(endpoint)
         version = self._bookmark_cache_version
         resp_data = await asyncio.to_thread(self._fetch_json_http, req)
         if version == self._bookmark_cache_version:
@@ -932,7 +1104,7 @@ class _BookmarkStore:
             self._bookmark_cache[cache_key] = (time.time(), resp_data)
             while len(self._bookmark_cache) > self.BOOKMARK_CACHE_MAX_SIZE:
                 self._bookmark_cache.pop(next(iter(self._bookmark_cache)))
-        return resp_data
+        return self._sort_remote_bookmarks(resp_data, sort_by)
 
     async def get_tags(self) -> list[str]:
         self._ensure_index_fresh()
@@ -1196,23 +1368,43 @@ class _BookmarkStore:
                 return []
         return [idx for idx in posting_lists[0] if idx in common]
 
-    def _search_local(self, query: str, limit: int) -> dict[str, Any]:
+    def _search_local(
+        self,
+        query: str,
+        limit: int,
+        *,
+        status: str = "all",
+        sort_by: str = "relevance",
+    ) -> dict[str, Any]:
         required_tags, text_terms = self._parse_query(query)
         candidate_indices = self._candidate_indices(required_tags)
         entries = self._entries
+        candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
+        if status == "unread":
+            candidates = [e for e in candidates if e.unread]
 
         if not text_terms:
-            if candidate_indices is None:
-                return {
-                    "count": len(entries),
-                    "results": [e.to_dict() for e in entries[:limit]],
-                }
-            return {
-                "count": len(candidate_indices),
-                "results": [entries[i].to_dict() for i in candidate_indices[:limit]],
-            }
+            matched = candidates
+            total = len(matched)
+            if sort_by == "oldest":
+                ordered = sorted(matched, key=lambda e: (e.date_added, e.bm_id or 0))[:limit]
+            elif sort_by == "title":
+                ordered = sorted(matched, key=lambda e: ((e.title or e.url).lower(), e.bm_id or 0))[:limit]
+            else:
+                ordered = matched[:limit]
+            return {"count": total, "results": [e.to_dict() for e in ordered]}
 
-        candidates = entries if candidate_indices is None else [entries[i] for i in candidate_indices]
+        if sort_by != "relevance":
+            matched = [e for e in candidates if all(e.matches_term(term) for term in text_terms)]
+            total = len(matched)
+            if sort_by == "oldest":
+                ordered = sorted(matched, key=lambda e: (e.date_added, e.bm_id or 0))[:limit]
+            elif sort_by == "title":
+                ordered = sorted(matched, key=lambda e: ((e.title or e.url).lower(), e.bm_id or 0))[:limit]
+            else:
+                ordered = matched[:limit]
+            return {"count": total, "results": [e.to_dict() for e in ordered]}
+
         b0: list[_IndexedBookmark] = []
         b1: list[_IndexedBookmark] = []
         b2: list[_IndexedBookmark] = []
@@ -1353,9 +1545,71 @@ class LinkdingPlugin(Plugin):
         url = bookmark.get("favicon_url")
         return WoxImage.new_url(url) if url else WoxImage.new_svg(LINKDING_ICON_SVG)
 
+    @staticmethod
+    def _build_refinements() -> list[QueryRefinement]:
+        return [
+            QueryRefinement(
+                id="status",
+                title="i18n:refinement_status_title",
+                type=QueryRefinementType.SINGLE_SELECT,
+                hotkey=_refinement_hotkey("s"),
+                default_value=["all"],
+                options=[
+                    QueryRefinementOption(value="all", title="i18n:refinement_status_all", keywords=["all", "active"]),
+                    QueryRefinementOption(value="unread", title="i18n:refinement_status_unread", keywords=["unread"]),
+                    QueryRefinementOption(
+                        value="archived", title="i18n:refinement_status_archived", keywords=["archived", "archive"]
+                    ),
+                ],
+            ),
+            QueryRefinement(
+                id="sort",
+                title="i18n:refinement_sort_title",
+                type=QueryRefinementType.SINGLE_SELECT,
+                hotkey=_refinement_hotkey("o"),
+                default_value=["relevance"],
+                options=[
+                    QueryRefinementOption(
+                        value="relevance", title="i18n:refinement_sort_relevance", keywords=["default", "relevance"]
+                    ),
+                    QueryRefinementOption(
+                        value="newest", title="i18n:refinement_sort_newest", keywords=["newest", "recent", "latest"]
+                    ),
+                    QueryRefinementOption(
+                        value="oldest", title="i18n:refinement_sort_oldest", keywords=["oldest", "earliest"]
+                    ),
+                    QueryRefinementOption(
+                        value="title", title="i18n:refinement_sort_title_asc", keywords=["title", "name", "az"]
+                    ),
+                ],
+            ),
+        ]
+
+    @staticmethod
+    def _extract_refinements(query: Query) -> tuple[str, str]:
+        refinements = query.refinements or {}
+        raw_status = (refinements.get("status") or "all").strip().lower()
+        status = raw_status if raw_status in REFINEMENT_STATUS_VALUES else "all"
+        raw_sort = (refinements.get("sort") or "relevance").strip().lower()
+        sort_by = raw_sort if raw_sort in REFINEMENT_SORT_VALUES else "relevance"
+        return status, sort_by
+
+    def _build_web_url(self, search_text: str, status: str = "all") -> str:
+        path = "/bookmarks/archived" if status == "archived" else "/bookmarks"
+        q = search_text.strip()
+        if status == "unread" and "!unread" not in q.lower().split():
+            q = f"{q} !unread".strip()
+        if q:
+            return f"{self.linkding_url}{path}?q={urllib.parse.quote(q)}"
+        return f"{self.linkding_url}{path}"
+
     async def _query(self, ctx: Context, query: Query, publication: _QueryPublication) -> QueryResponse:
         intent = _parse_query_intent(query)
         if isinstance(intent, _EmptyIntent):
+            if not intent.is_selection:
+                status, sort_by = self._extract_refinements(query)
+                if status != "all" or sort_by != "relevance":
+                    return await self._search_bookmarks(ctx, "", status=status, sort_by=sort_by)
             await self._clear_status(ctx)
             sub_title = (
                 f"Linkding: {self.linkding_url}"
@@ -1372,6 +1626,7 @@ class LinkdingPlugin(Plugin):
                         icon=WoxImage.new_svg(LINKDING_ICON_SVG),
                     )
                 ],
+                refinements=[] if intent.is_selection else self._build_refinements(),
                 layout=layout,
             )
 
@@ -1389,23 +1644,29 @@ class LinkdingPlugin(Plugin):
         if isinstance(intent, _SelectionSearchIntent):
             return await self._handle_selection_bookmark_search(ctx, query, intent.search_text, publication)
 
-        return await self._search_bookmarks(ctx, intent.search_text)
+        status, sort_by = self._extract_refinements(query)
+        return await self._search_bookmarks(ctx, intent.search_text, status=status, sort_by=sort_by)
 
-    async def _search_bookmarks(self, ctx: Context, search_text: str) -> QueryResponse:
-        encoded_q = urllib.parse.quote(search_text)
+    async def _search_bookmarks(
+        self, ctx: Context, search_text: str, *, status: str = "all", sort_by: str = "relevance"
+    ) -> QueryResponse:
+        refinements = self._build_refinements()
         try:
-            resp_data = await self._store.search_bookmarks(search_text, self.max_results)
+            resp_data = await self._store.search_bookmarks(
+                search_text, self.max_results, status=status, sort_by=sort_by
+            )
         except Exception as e:
             await self._clear_status(ctx)
             return QueryResponse(
                 results=[self._error_result(e, "i18n:error_search_bookmarks")],
+                refinements=refinements,
             )
 
         raw_bookmarks: list[dict[str, Any]] = resp_data.get("results", [])
         total_count = resp_data.get("count", len(raw_bookmarks))
         await self._show_status(ctx, await self._translate(ctx, "toolbar_bookmarks_found", count=total_count))
 
-        web_search_url = f"{self.linkding_url}/bookmarks?q={encoded_q}"
+        web_search_url = self._build_web_url(search_text, status)
 
         if not raw_bookmarks:
             return QueryResponse(
@@ -1418,19 +1679,23 @@ class LinkdingPlugin(Plugin):
                         actions=[
                             ResultAction(
                                 name="i18n:action_open_in_linkding",
-                                icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                                icon=WoxImage.new_svg(ACTION_OPEN_SVG),
                                 is_default=True,
                                 action=self._create_open_url_action(web_search_url),
                             )
                         ],
                     )
-                ]
+                ],
+                refinements=refinements,
             )
 
-        return QueryResponse(results=[
-            self._bookmark_result(item, web_search_url, float(len(raw_bookmarks) - index))
-            for index, item in enumerate(raw_bookmarks)
-        ])
+        return QueryResponse(
+            results=[
+                self._bookmark_result(item, web_search_url, float(len(raw_bookmarks) - index))
+                for index, item in enumerate(raw_bookmarks)
+            ],
+            refinements=refinements,
+        )
 
     def _bookmark_result(
         self, bookmark: dict[str, Any], web_search_url: str, score: float = 0.0,
@@ -1454,15 +1719,15 @@ class LinkdingPlugin(Plugin):
             restore=QueryResultRestore(data=restore_data, dynamic=False),
             actions=[
                 ResultAction(
-                    name="i18n:action_open_url", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                    name="i18n:action_open_url", icon=WoxImage.new_svg(ACTION_OPEN_SVG),
                     is_default=True, action=self._create_open_url_action(url),
                 ),
                 ResultAction(
-                    name="i18n:action_copy_url", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                    name="i18n:action_copy_url", icon=WoxImage.new_svg(ACTION_COPY_SVG),
                     action=self._create_copy_url_action(url),
                 ),
                 ResultAction(
-                    name="i18n:action_open_in_linkding", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                    name="i18n:action_open_in_linkding", icon=WoxImage.new_svg(ACTION_OPEN_SVG),
                     action=self._create_open_url_action(web_search_url),
                 ),
             ],
@@ -1484,22 +1749,25 @@ class LinkdingPlugin(Plugin):
             layout=QueryLayout(result_preview_width_ratio=0.6),
         )
 
+    async def _resolve_trigger_keyword(self, ctx: Context, query_trigger: str = "") -> str:
+        if query_trigger and query_trigger != "*":
+            return query_trigger
+        try:
+            configured_keywords = json.loads(await self.api.get_setting(ctx, "TriggerKeywords") or "[]")
+        except (TypeError, ValueError):
+            configured_keywords = []
+        return next(
+            (kw for kw in configured_keywords if isinstance(kw, str) and kw and kw != "*"),
+            self.DEFAULT_TRIGGER_KEYWORD,
+        )
+
     async def _load_selection_bookmark_result(
         self, ctx: Context, query: Query, search_text: str,
     ) -> Result:
         try:
             await self._clear_status(ctx)
             resp_data = await self._store.search_bookmarks(search_text, self.max_results)
-            trigger_keyword = query.trigger_keyword or self.DEFAULT_TRIGGER_KEYWORD
-            if not query.trigger_keyword:
-                # Resolve in the background so Enter needs no settings read.
-                configured_keywords = json.loads(
-                    await self.api.get_setting(ctx, "TriggerKeywords") or "[]"
-                )
-                trigger_keyword = next(
-                    (keyword for keyword in configured_keywords if keyword != "*"),
-                    self.DEFAULT_TRIGGER_KEYWORD,
-                )
+            trigger_keyword = await self._resolve_trigger_keyword(ctx, query.trigger_keyword)
             return await self._selection_bookmark_result(
                 ctx, search_text, trigger_keyword, resp_data.get("results", []),
             )
@@ -1653,11 +1921,11 @@ class LinkdingPlugin(Plugin):
                 icon=WoxImage.new_svg(LINKDING_ICON_SVG),
                 actions=[
                     ResultAction(
-                        name="i18n:action_save_bookmark", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                        name="i18n:action_save_bookmark", icon=WoxImage.new_svg(ACTION_ADD_SVG),
                         is_default=True, action=self._create_save_bookmark_action(url, tags, title),
                     ),
                     ResultAction(
-                        name="i18n:action_open_url", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                        name="i18n:action_open_url", icon=WoxImage.new_svg(ACTION_OPEN_SVG),
                         action=self._create_open_url_action(url),
                     ),
                 ],
@@ -1760,7 +2028,7 @@ class LinkdingPlugin(Plugin):
                 ]
             )
 
-        trigger = query.trigger_keyword or self.DEFAULT_TRIGGER_KEYWORD
+        trigger = await self._resolve_trigger_keyword(ctx, query.trigger_keyword)
         results: list[Result] = []
         total_matching = len(matching_tags)
         for index, tag in enumerate(matching_tags[: self.max_results]):
@@ -1802,7 +2070,7 @@ class LinkdingPlugin(Plugin):
             actions=[
                 ResultAction(
                     name="i18n:tag_action_select",
-                    icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                    icon=WoxImage.new_svg(ACTION_SEARCH_SVG),
                     is_default=True,
                     prevent_hide_after_action=True,
                     action=self._create_select_tag_action(tag, trigger, raw_prefix),
@@ -1828,7 +2096,8 @@ class LinkdingPlugin(Plugin):
             tag = (request.data.get("tag") or "").strip()
             if not tag:
                 return None
-            return self._tag_result(tag, self.DEFAULT_TRIGGER_KEYWORD)
+            trigger = await self._resolve_trigger_keyword(ctx)
+            return self._tag_result(tag, trigger)
 
         if kind == "bookmark":
             if not self.linkding_url or not self.api_token:
@@ -2103,6 +2372,171 @@ class LinkdingPlugin(Plugin):
                 "bookmark": self._tool_bookmark_payload(saved),
             }
         )
+
+    WIDGET_BOOKMARKS_ID = "bookmarks-list"
+    WIDGET_DEFAULT_MAX_ITEMS = 5
+    WIDGET_MAX_ITEMS_LIMIT = 20
+
+    @classmethod
+    def _parse_widget_max_items(cls, raw_value: str | None) -> int:
+        if raw_value and raw_value.strip().isdigit():
+            parsed = int(raw_value.strip())
+            if parsed > 0:
+                return min(parsed, cls.WIDGET_MAX_ITEMS_LIMIT)
+        return cls.WIDGET_DEFAULT_MAX_ITEMS
+
+    def _widget_bookmark_icon(self, bookmark: dict[str, Any]) -> str:
+        favicon_url = bookmark.get("favicon_url")
+        if favicon_url:
+            fresh, cached = self._favicons.get_cached(favicon_url)
+            if fresh and cached is not None:
+                return f"{cached.image_type.value}:{cached.image_data}"
+        return f"svg:{LINKDING_ICON_SVG}"
+
+    async def _resolve_widget_title(
+        self, ctx: Context, custom_title: str, filter_query: str, status: str,
+    ) -> str:
+        if custom_title:
+            return custom_title
+        parts: list[str] = []
+        if status == "unread":
+            parts.append(await self._translate(ctx, "refinement_status_unread"))
+        elif status == "archived":
+            parts.append(await self._translate(ctx, "refinement_status_archived"))
+        if filter_query:
+            parts.append(filter_query)
+        if not parts:
+            return "i18n:widget_bookmarks_name"
+        return f"Linkding · {' · '.join(parts)}"
+
+    async def get_widget_snapshots(
+        self, ctx: Context, option: dict[str, Any],
+    ) -> dict[str, Any]:
+        snapshots: list[dict[str, Any]] = []
+        batch_cache: dict[tuple[str, int, str], dict[str, Any]] = {}
+
+        for req in option.get("Instances", []):
+            instance_id = req.get("InstanceId", "")
+            widget_id = req.get("WidgetId", "")
+            if widget_id != self.WIDGET_BOOKMARKS_ID:
+                continue
+
+            settings = req.get("Settings") or {}
+            custom_title = (settings.get("title") or "").strip()
+            filter_query = (settings.get("filter_query") or "").strip()
+            raw_status = (settings.get("status") or "all").strip().lower()
+            status = raw_status if raw_status in REFINEMENT_STATUS_VALUES else "all"
+            max_items = self._parse_widget_max_items(settings.get("max_items"))
+            title = await self._resolve_widget_title(ctx, custom_title, filter_query, status)
+
+            if not self.linkding_url or not self.api_token:
+                snapshots.append(
+                    {
+                        "InstanceId": instance_id,
+                        "Title": title,
+                        "EmptyState": {
+                            "Title": "i18n:widget_empty_unconfigured_title",
+                            "Subtitle": "i18n:widget_empty_unconfigured_sub",
+                        },
+                    }
+                )
+                continue
+
+            cache_key = (filter_query, max_items, status)
+            try:
+                if cache_key not in batch_cache:
+                    batch_cache[cache_key] = await self._store.search_bookmarks(
+                        filter_query, max_items, status=status
+                    )
+                resp_data = batch_cache[cache_key]
+            except Exception as exc:
+                snapshots.append(
+                    {
+                        "InstanceId": instance_id,
+                        "Title": title,
+                        "Error": str(exc),
+                    }
+                )
+                continue
+
+            web_url = self._build_web_url(filter_query, status)
+            card_action_id = f"open:{web_url}"
+            actions: list[dict[str, Any]] = [
+                {
+                    "Id": card_action_id,
+                    "Title": "i18n:action_open_in_linkding",
+                    "SearchAliases": ["Open in Linkding", "Linkding"],
+                }
+            ]
+            seen_action_ids: set[str] = {card_action_id}
+
+            raw_bookmarks: list[dict[str, Any]] = resp_data.get("results", [])[:max_items]
+            if not raw_bookmarks:
+                snapshots.append(
+                    {
+                        "InstanceId": instance_id,
+                        "UpdatedAtMs": int(time.time() * 1000),
+                        "Title": title,
+                        "EmptyState": {
+                            "Title": "i18n:widget_empty_no_bookmarks_title",
+                            "Subtitle": "i18n:widget_empty_no_bookmarks_sub",
+                        },
+                        "CardActionIds": [card_action_id],
+                        "Actions": actions,
+                    }
+                )
+                continue
+
+            items: list[dict[str, Any]] = []
+            for bm in raw_bookmarks:
+                bm_url = bm.get("url") or ""
+                bm_title = bm.get("title") or bm.get("website_title") or bm_url
+                bm_id = str(bm.get("id")) if bm.get("id") is not None else bm_url
+                action_id = f"open:{bm_url}"
+                if action_id not in seen_action_ids:
+                    seen_action_ids.add(action_id)
+                    actions.append(
+                        {
+                            "Id": action_id,
+                            "Title": "i18n:action_open_url",
+                            "SearchAliases": ["Open in Browser", bm_title],
+                        }
+                    )
+                item: dict[str, Any] = {
+                    "Id": bm_id,
+                    "Title": bm_title,
+                    "Subtitle": bm_url,
+                    "Icon": self._widget_bookmark_icon(bm),
+                    "ActionId": action_id,
+                }
+                tags = [f"#{t}" for t in (bm.get("tag_names") or [])[:2]]
+                if tags:
+                    item["Accessory"] = " ".join(tags)
+                items.append(item)
+
+            snapshots.append(
+                {
+                    "InstanceId": instance_id,
+                    "UpdatedAtMs": int(time.time() * 1000),
+                    "Title": title,
+                    "Items": items,
+                    "CardActionIds": [card_action_id],
+                    "Actions": actions,
+                }
+            )
+
+        return {"Snapshots": snapshots}
+
+    async def run_widget_action(
+        self, ctx: Context, option: dict[str, Any],
+    ) -> dict[str, bool]:
+        action_id = (option.get("ActionId") or "").strip()
+        if action_id.startswith("open:"):
+            target_url = action_id[len("open:"):].strip()
+            if target_url:
+                webbrowser.open(target_url)
+                return {"Success": True}
+        return {"Success": False}
 
 
 plugin = LinkdingPlugin()
