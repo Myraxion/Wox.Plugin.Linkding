@@ -1400,24 +1400,17 @@ class _BookmarkStore:
         if status == "unread":
             candidates = [e for e in candidates if e.unread]
 
-        if not text_terms:
-            matched = candidates
+        if not text_terms or sort_by != "relevance":
+            matched = (
+                candidates
+                if not text_terms
+                else [e for e in candidates if all(e.matches_term(term) for term in text_terms)]
+            )
             total = len(matched)
             if sort_by == "oldest":
                 ordered = sorted(matched, key=lambda e: (e.date_added, e.bm_id or 0))[:limit]
             elif sort_by == "title":
-                ordered = sorted(matched, key=lambda e: ((e.title or e.url).lower(), e.bm_id or 0))[:limit]
-            else:
-                ordered = matched[:limit]
-            return {"count": total, "results": [e.to_dict() for e in ordered]}
-
-        if sort_by != "relevance":
-            matched = [e for e in candidates if all(e.matches_term(term) for term in text_terms)]
-            total = len(matched)
-            if sort_by == "oldest":
-                ordered = sorted(matched, key=lambda e: (e.date_added, e.bm_id or 0))[:limit]
-            elif sort_by == "title":
-                ordered = sorted(matched, key=lambda e: ((e.title or e.url).lower(), e.bm_id or 0))[:limit]
+                ordered = sorted(matched, key=lambda e: (e.title_lower or e.url_lower, e.bm_id or 0))[:limit]
             else:
                 ordered = matched[:limit]
             return {"count": total, "results": [e.to_dict() for e in ordered]}
@@ -2378,6 +2371,13 @@ class LinkdingPlugin(Plugin):
         if err := self._require_configured_error():
             return err
         url = str(option.arguments.get("url") or "").strip()
+        if not SCHEME_REGEX.match(url) or not urllib.parse.urlsplit(url).netloc:
+            return InvokePluginToolHandlerResult(
+                error=PluginToolError(
+                    code="INVALID_ARGUMENTS",
+                    message="url must be a valid http(s) URL",
+                )
+            )
         title = str(option.arguments.get("title") or "").strip()
         raw_tags = option.arguments.get("tags") or []
         tags = [str(t) for t in raw_tags]
@@ -2430,6 +2430,102 @@ class LinkdingPlugin(Plugin):
             return "i18n:widget_bookmarks_name"
         return f"Linkding · {' · '.join(parts)}"
 
+    def _build_widget_items_and_actions(
+        self, raw_bookmarks: list[dict[str, Any]], web_url: str,
+    ) -> tuple[list[dict[str, Any]], str, list[dict[str, Any]]]:
+        card_action_id = f"open:{web_url}"
+        actions: list[dict[str, Any]] = [
+            {
+                "Id": card_action_id,
+                "Title": "i18n:action_open_in_linkding",
+                "SearchAliases": ["Open in Linkding", "Linkding"],
+            }
+        ]
+        seen_action_ids: set[str] = {card_action_id}
+        items: list[dict[str, Any]] = []
+
+        for bm in raw_bookmarks:
+            bm_url = bm.get("url") or ""
+            bm_title = bm.get("title") or bm.get("website_title") or bm_url
+            bm_id = str(bm.get("id")) if bm.get("id") is not None else bm_url
+            action_id = f"open:{bm_url}"
+            if action_id not in seen_action_ids:
+                seen_action_ids.add(action_id)
+                actions.append(
+                    {
+                        "Id": action_id,
+                        "Title": "i18n:action_open_url",
+                        "SearchAliases": ["Open in Browser", bm_title],
+                    }
+                )
+            item: dict[str, Any] = {
+                "Id": bm_id,
+                "Title": bm_title,
+                "Subtitle": bm_url,
+                "Icon": self._widget_bookmark_icon(bm),
+                "ActionId": action_id,
+            }
+            tags = [f"#{t}" for t in (bm.get("tag_names") or [])[:2]]
+            if tags:
+                item["Accessory"] = " ".join(tags)
+            items.append(item)
+
+        return items, card_action_id, actions
+
+    async def _build_widget_snapshot(
+        self,
+        ctx: Context,
+        req: dict[str, Any],
+        batch_cache: dict[tuple[str, int, str], dict[str, Any]],
+    ) -> dict[str, Any]:
+        instance_id = req.get("InstanceId", "")
+        settings = req.get("Settings") or {}
+        custom_title = (settings.get("title") or "").strip()
+        filter_query = (settings.get("filter_query") or "").strip()
+        raw_status = (settings.get("status") or "all").strip().lower()
+        status = raw_status if raw_status in REFINEMENT_STATUS_VALUES else "all"
+        max_items = self._parse_widget_max_items(settings.get("max_items"))
+        title = await self._resolve_widget_title(ctx, custom_title, filter_query, status)
+
+        if not self.linkding_url or not self.api_token:
+            return {
+                "InstanceId": instance_id,
+                "Title": title,
+                "EmptyState": {
+                    "Title": "i18n:widget_empty_unconfigured_title",
+                    "Subtitle": "i18n:widget_empty_unconfigured_sub",
+                },
+            }
+
+        cache_key = (filter_query, max_items, status)
+        try:
+            if cache_key not in batch_cache:
+                batch_cache[cache_key] = await self._store.search_bookmarks(
+                    filter_query, max_items, status=status
+                )
+            resp_data = batch_cache[cache_key]
+        except Exception as exc:
+            return {"InstanceId": instance_id, "Title": title, "Error": str(exc)}
+
+        web_url = self._build_web_url(filter_query, status)
+        raw_bookmarks: list[dict[str, Any]] = resp_data.get("results", [])[:max_items]
+        items, card_action_id, actions = self._build_widget_items_and_actions(raw_bookmarks, web_url)
+        snapshot: dict[str, Any] = {
+            "InstanceId": instance_id,
+            "UpdatedAtMs": int(time.time() * 1000),
+            "Title": title,
+            "CardActionIds": [card_action_id],
+            "Actions": actions,
+        }
+        if not items:
+            snapshot["EmptyState"] = {
+                "Title": "i18n:widget_empty_no_bookmarks_title",
+                "Subtitle": "i18n:widget_empty_no_bookmarks_sub",
+            }
+        else:
+            snapshot["Items"] = items
+        return snapshot
+
     async def get_widget_snapshots(
         self, ctx: Context, option: dict[str, Any],
     ) -> dict[str, Any]:
@@ -2437,114 +2533,9 @@ class LinkdingPlugin(Plugin):
         batch_cache: dict[tuple[str, int, str], dict[str, Any]] = {}
 
         for req in option.get("Instances", []):
-            instance_id = req.get("InstanceId", "")
-            widget_id = req.get("WidgetId", "")
-            if widget_id != self.WIDGET_BOOKMARKS_ID:
+            if req.get("WidgetId", "") != self.WIDGET_BOOKMARKS_ID:
                 continue
-
-            settings = req.get("Settings") or {}
-            custom_title = (settings.get("title") or "").strip()
-            filter_query = (settings.get("filter_query") or "").strip()
-            raw_status = (settings.get("status") or "all").strip().lower()
-            status = raw_status if raw_status in REFINEMENT_STATUS_VALUES else "all"
-            max_items = self._parse_widget_max_items(settings.get("max_items"))
-            title = await self._resolve_widget_title(ctx, custom_title, filter_query, status)
-
-            if not self.linkding_url or not self.api_token:
-                snapshots.append(
-                    {
-                        "InstanceId": instance_id,
-                        "Title": title,
-                        "EmptyState": {
-                            "Title": "i18n:widget_empty_unconfigured_title",
-                            "Subtitle": "i18n:widget_empty_unconfigured_sub",
-                        },
-                    }
-                )
-                continue
-
-            cache_key = (filter_query, max_items, status)
-            try:
-                if cache_key not in batch_cache:
-                    batch_cache[cache_key] = await self._store.search_bookmarks(
-                        filter_query, max_items, status=status
-                    )
-                resp_data = batch_cache[cache_key]
-            except Exception as exc:
-                snapshots.append(
-                    {
-                        "InstanceId": instance_id,
-                        "Title": title,
-                        "Error": str(exc),
-                    }
-                )
-                continue
-
-            web_url = self._build_web_url(filter_query, status)
-            card_action_id = f"open:{web_url}"
-            actions: list[dict[str, Any]] = [
-                {
-                    "Id": card_action_id,
-                    "Title": "i18n:action_open_in_linkding",
-                    "SearchAliases": ["Open in Linkding", "Linkding"],
-                }
-            ]
-            seen_action_ids: set[str] = {card_action_id}
-
-            raw_bookmarks: list[dict[str, Any]] = resp_data.get("results", [])[:max_items]
-            if not raw_bookmarks:
-                snapshots.append(
-                    {
-                        "InstanceId": instance_id,
-                        "UpdatedAtMs": int(time.time() * 1000),
-                        "Title": title,
-                        "EmptyState": {
-                            "Title": "i18n:widget_empty_no_bookmarks_title",
-                            "Subtitle": "i18n:widget_empty_no_bookmarks_sub",
-                        },
-                        "CardActionIds": [card_action_id],
-                        "Actions": actions,
-                    }
-                )
-                continue
-
-            items: list[dict[str, Any]] = []
-            for bm in raw_bookmarks:
-                bm_url = bm.get("url") or ""
-                bm_title = bm.get("title") or bm.get("website_title") or bm_url
-                bm_id = str(bm.get("id")) if bm.get("id") is not None else bm_url
-                action_id = f"open:{bm_url}"
-                if action_id not in seen_action_ids:
-                    seen_action_ids.add(action_id)
-                    actions.append(
-                        {
-                            "Id": action_id,
-                            "Title": "i18n:action_open_url",
-                            "SearchAliases": ["Open in Browser", bm_title],
-                        }
-                    )
-                item: dict[str, Any] = {
-                    "Id": bm_id,
-                    "Title": bm_title,
-                    "Subtitle": bm_url,
-                    "Icon": self._widget_bookmark_icon(bm),
-                    "ActionId": action_id,
-                }
-                tags = [f"#{t}" for t in (bm.get("tag_names") or [])[:2]]
-                if tags:
-                    item["Accessory"] = " ".join(tags)
-                items.append(item)
-
-            snapshots.append(
-                {
-                    "InstanceId": instance_id,
-                    "UpdatedAtMs": int(time.time() * 1000),
-                    "Title": title,
-                    "Items": items,
-                    "CardActionIds": [card_action_id],
-                    "Actions": actions,
-                }
-            )
+            snapshots.append(await self._build_widget_snapshot(ctx, req, batch_cache))
 
         return {"Snapshots": snapshots}
 

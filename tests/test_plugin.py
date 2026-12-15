@@ -4474,6 +4474,23 @@ class TestWox252Features(unittest.IsolatedAsyncioTestCase):
 
             self.assertFalse(cache_file.exists())
 
+    async def test_plugin_tool_save_bookmark_rejects_invalid_urls(self):
+        from unittest.mock import patch
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+        save_tool = self.mock_api.registered_plugin_tools["save_bookmark"]
+
+        with patch("urllib.request.urlopen", side_effect=AssertionError("Should not call API for invalid URL")):
+            for bad_url in ("   ", "not-a-url", "ftp://example.com", "https://"):
+                res = await save_tool.handler(
+                    self.ctx,
+                    InvokePluginToolHandlerOption(arguments={"url": bad_url}),
+                )
+                self.assertIsNotNone(res.error, f"Expected error for {bad_url!r}")
+                self.assertEqual(res.error.code, "INVALID_ARGUMENTS")
+                self.assertIsNone(res.output)
+
 
 class TestWox252MediumPriorityFeatures(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
