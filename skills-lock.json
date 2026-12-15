@@ -8,8 +8,8 @@
       "sourceType": "github"
     },
     "code-review": {
-      "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
-      "computedHash": "0754aabfc90c431bd4c6136283c4f950deaec881673747d2e4ea01c5d6081e39",
+      "commit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "computedHash": "1bcd7a01fbe7aac807def8ae9248b2c30ee8ccf0c4b66971de1b2f44eb8fcd9f",
       "skillPath": "skills/engineering/code-review/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
@@ -71,8 +71,8 @@
       "sourceType": "github"
     },
     "improve-codebase-architecture": {
-      "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
-      "computedHash": "5d69191136d3a0d622ff3a4a07dfa96ec286326380946b8a5e335d5cb6f6b8bc",
+      "commit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "computedHash": "ba3c687d1f7e318ce14494332edac52d2ee8acc79ed5026b2772ee2fbc4212d3",
       "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
@@ -92,8 +92,8 @@
       "sourceType": "github"
     },
     "setup-matt-pocock-skills": {
-      "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
-      "computedHash": "753a3b872e236163943fee66ca797cd74cd98539904da1db5e544c8c25a57f07",
+      "commit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "computedHash": "51a3ffdded8e68675ab49ea3d14079b73d1d9f7c0a3ba553d290d3ca05e8d415",
       "skillPath": "skills/engineering/setup-matt-pocock-skills/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
@@ -106,8 +106,8 @@
       "sourceType": "github"
     },
     "teach": {
-      "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
-      "computedHash": "e890d5ada762a45cace2d5027809195e20c9df8f8e64db86835d1b913706478b",
+      "commit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "computedHash": "6bc7be78af568fde6118b80731e3499ce6a7ee031ecb8c135218dbb26406dee0",
       "skillPath": "skills/productivity/teach/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
@@ -148,8 +148,8 @@
       "sourceType": "github"
     },
     "wayfinder": {
-      "commit": "26fa27ad68141638ee4bc87a99b37dbca79a13da",
-      "computedHash": "1759f6f809537f973152b04fef4f4391fae0cf488051426af68c247e1a7f3e11",
+      "commit": "665a2d04a818b88e57e5f535f958794134857c25",
+      "computedHash": "9cdc4c61a585c02b7b763f9961556c8404980e16d6901c1707e87ac84f67164c",
       "skillPath": "skills/engineering/wayfinder/SKILL.md",
       "source": "mattpocock/skills",
       "sourceType": "github"
@@ -162,15 +162,15 @@
       "sourceType": "github"
     },
     "wox-plugin-creator": {
-      "commit": "9923ae445a74803e5d86bb82a6bfbdf78fe02bb3",
-      "computedHash": "a6b8c70485df345fbdfa75c8dce7903d6eb7804f95811449cb1b52828a317fa8",
+      "commit": "f6a8301061eba3714462070cdfcee1036b6f7869",
+      "computedHash": "81737768aeda249c70fa04362415ea8563a3eb56e935178edd73bdaea6e2a3f7",
       "skillPath": ".agents/skills/wox-plugin-creator/SKILL.md",
       "source": "Wox-launcher/Wox",
       "sourceType": "github"
     },
     "wox-plugin-submit2store": {
-      "commit": "9923ae445a74803e5d86bb82a6bfbdf78fe02bb3",
-      "computedHash": "33639ca3aeff2ff3dea6870a7e7ce41053fce84325efbb45c4323692ea0736da",
+      "commit": "f6a8301061eba3714462070cdfcee1036b6f7869",
+      "computedHash": "4938349b1ab7a4cada89ba2917931ef6473d79bb569401135cfe0d176a864b59",
       "skillPath": ".agents/skills/wox-plugin-submit2store/SKILL.md",
       "source": "Wox-launcher/Wox",
       "sourceType": "github"
