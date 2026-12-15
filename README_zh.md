@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Wox-v2.4.2+-5856e0.svg" alt="Min Wox Version" />
+  <img src="https://img.shields.io/badge/Wox-v2.5.2+-5856e0.svg" alt="Min Wox Version" />
   <img src="https://img.shields.io/badge/Runtime-Python%203-blue.svg" alt="Python Runtime" />
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License" />
 </p>
@@ -40,6 +40,12 @@
   - 支持自定义标题：带协议 URL 后的非标签词将作为书签标题保存（如 `ld https://example.com 我的标题 #dev`）。
 - 📌 **支持 Selection Query 选区查询**
   - 选中文本或链接，按下 Wox 选区查询快捷键与本插件联动：识别为网址则展示查重与快捷保存，普通文本则展示书签列表预览并支持回车展开交互搜索。
+- 🎛️ **查询筛选器（Refinements）与主页卡片（Widget）**
+  - 支持在搜索结果中直接按**状态**（全部 / 未读 / 已归档）和**排序**（默认 / 最新添加 / 最早添加 / 标题 A-Z）进行二次筛选。
+  - 提供 **Linkding 书签** 主页卡片，支持自定义卡片标题、关键词/`#标签` 筛选条件、书签状态与显示条数。
+- 🔗 **跨插件结果动作与 AI 插件工具**
+  - 为其他 Wox 插件的 URL 结果提供 **保存到 Linkding** 快捷动作，支持附加标题与标签。
+  - 注册 `search_bookmarks`、`list_tags`、`save_bookmark` 插件工具供 Wox AI 调用，并支持本地磁盘缓存以实现冷启动秒开。
 
 ---
 

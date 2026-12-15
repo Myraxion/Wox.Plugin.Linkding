@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Wox-v2.4.2+-5856e0.svg" alt="Min Wox Version" />
+  <img src="https://img.shields.io/badge/Wox-v2.5.2+-5856e0.svg" alt="Min Wox Version" />
   <img src="https://img.shields.io/badge/Runtime-Python%203-blue.svg" alt="Python Runtime" />
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License" />
 </p>
@@ -40,6 +40,12 @@
   - Custom title support: non-tag words after an explicit-scheme URL are saved as the bookmark title (e.g., `ld https://example.com My Title #dev`).
 - 📌 **Selection Query Support**
   - Select text or a URL and press the Wox Selection hotkey to interact with Linkding: recognized URLs trigger duplicate checking and quick saving, while plain text shows a bookmark preview list that expands into an interactive search on Enter.
+- 🎛️ **Query Refinements & Homepage Widget**
+  - Filter bookmark searches by **Status** (`All`, `Unread`, `Archived`) and **Sort** order (`Default`, `Newest`, `Oldest`, `Title A-Z`) directly from Wox query refinements.
+  - Add the **Linkding Bookmarks** widget to your Wox homepage with customizable card title, filter query, status, and item limit.
+- 🔗 **Cross-Plugin Actions & AI Plugin Tools**
+  - Save URL results from any other Wox plugin directly via the **Save to Linkding** result action with optional title and tags.
+  - Exposes `search_bookmarks`, `list_tags`, and `save_bookmark` tools for Wox AI workflows, backed by persistent disk cache for instant cold starts.
 
 ---
 
