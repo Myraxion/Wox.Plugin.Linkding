@@ -342,6 +342,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -378,7 +379,6 @@ from wox_plugin import (
     ResultAction,
     ResultActionDescriptor,
     ResultActionMatcher,
-    ResultActionType,
     ResultFormActionContext,
     ResultPayloadType,
     ResultTail,
@@ -877,6 +877,8 @@ class _BookmarkStore:
     def __init__(self, *, auto_sync: bool = True) -> None:
         self._auto_sync: bool = auto_sync
         self._cache_dir: str = ""
+        self._disk_cache_lock: threading.Lock = threading.Lock()
+        self._disk_cache_version: int = 0
         self._url: str = ""
         self._token: str = ""
         self._by_key: dict[Any, _IndexedBookmark] = {}
@@ -906,13 +908,15 @@ class _BookmarkStore:
         return Path(self._cache_dir) / self.CACHE_FILENAME
 
     def clear_disk_cache(self) -> None:
-        path = self._cache_file_path()
-        if path is None:
-            return
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            _logger.debug("Failed to remove local index cache: %s", exc)
+        with self._disk_cache_lock:
+            self._disk_cache_version += 1
+            path = self._cache_file_path()
+            if path is None:
+                return
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                _logger.debug("Failed to remove local index cache: %s", exc)
 
     def _load_disk_cache(self, expected_url: str) -> bool:
         path = self._cache_file_path()
@@ -961,21 +965,32 @@ class _BookmarkStore:
             "bookmarks": [entry.to_cache_dict() for entry in self._entries],
         }
 
-    def _write_cache_file(self, payload: dict[str, Any]) -> None:
-        path = self._cache_file_path()
-        if path is None:
+    async def _persist_disk_cache(self) -> None:
+        if not self._cache_dir:
             return
-        tmp_path = path.with_suffix(".tmp")
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_path, path)
-        except OSError as exc:
-            _logger.debug("Failed to write local index cache: %s", exc)
+        version = self._disk_cache_version
+        payload = self._build_cache_payload()
+        await asyncio.to_thread(self._write_cache_file, payload, version)
+
+    def _write_cache_file(self, payload: dict[str, Any], expected_version: int) -> None:
+        serialized = json.dumps(payload, ensure_ascii=False)
+        with self._disk_cache_lock:
+            if expected_version != self._disk_cache_version:
+                return
+            path = self._cache_file_path()
+            if path is None:
+                return
+            tmp_path = path.with_suffix(".tmp")
             try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path.write_text(serialized, encoding="utf-8")
+                os.replace(tmp_path, path)
+            except OSError as exc:
+                _logger.debug("Failed to write local index cache: %s", exc)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def configure(self, url: str, token: str, *, trigger_sync: bool = False) -> None:
         self._invalidate_data_caches(include_tags=True)
@@ -1030,8 +1045,7 @@ class _BookmarkStore:
         if is_full:
             self._last_full_sync_time = sync_time
         self._last_modified_iso = max_modified or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        if self._cache_dir:
-            await asyncio.to_thread(self._write_cache_file, self._build_cache_payload())
+        await self._persist_disk_cache()
         return True
 
     async def wait_for_sync(self) -> bool | None:
@@ -1183,8 +1197,7 @@ class _BookmarkStore:
                 "tag_names": created.get("tag_names") if created.get("tag_names") is not None else list(tags),
             }
             self._upsert_local(merged)
-            if self._cache_dir:
-                await asyncio.to_thread(self._write_cache_file, self._build_cache_payload())
+            await self._persist_disk_cache()
         return created
 
     def _invalidate_data_caches(self, *, include_tags: bool = True) -> None:
@@ -1198,6 +1211,8 @@ class _BookmarkStore:
 
     def _invalidate_index(self) -> None:
         self._index_version += 1
+        with self._disk_cache_lock:
+            self._disk_cache_version += 1
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
         self._sync_task = None
@@ -2113,7 +2128,11 @@ class LinkdingPlugin(Plugin):
                 return None
             bm_url = bookmark.get("url") or url
             web_search_url = f"{self.linkding_url}/bookmarks?q={urllib.parse.quote(bm_url)}"
-            return self._bookmark_result(bookmark, web_search_url)
+            result = self._bookmark_result(bookmark, web_search_url)
+            favicon_url = bookmark.get("favicon_url")
+            if favicon_url:
+                result.icon = (await self._favicons.fetch(favicon_url)) or WoxImage.new_svg(LINKDING_ICON_SVG)
+            return result
 
         return None
 
@@ -2152,7 +2171,7 @@ class LinkdingPlugin(Plugin):
                 action=ResultActionDescriptor(
                     id="save_to_linkding",
                     name="i18n:result_action_save_to_linkding",
-                    type=ResultActionType.FORM,
+                    type="form",
                     icon=WoxImage.new_svg(ACTION_ADD_SVG),
                     search_aliases=["linkding", "bookmark", "save"],
                     matcher=ResultActionMatcher(

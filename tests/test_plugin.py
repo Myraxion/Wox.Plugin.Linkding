@@ -4358,6 +4358,122 @@ class TestWox252Features(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(err_res.error)
         self.assertEqual(err_res.error.code, "NOT_CONFIGURED")
 
+    async def test_restore_query_result_resolves_favicon_and_falls_back_to_svg(self):
+        from unittest.mock import MagicMock, patch
+        import urllib.error
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        png_bytes = b"\x89PNG\r\n\x1a\nfake-png"
+        bm_ok = {
+            "id": 77,
+            "url": "https://woxlauncher.com",
+            "title": "Wox Launcher",
+            "tag_names": ["tools"],
+            "favicon_url": "https://linkding.example.com/static/wox.png",
+        }
+        bm_broken = {
+            "id": 78,
+            "url": "https://broken.example.com",
+            "title": "Broken Icon",
+            "tag_names": [],
+            "favicon_url": "https://linkding.example.com/static/missing.png",
+        }
+
+        def fake_urlopen(req, timeout=10):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/api/bookmarks/77/"):
+                return self._mock_json_response(bm_ok)
+            if url.endswith("/api/bookmarks/78/"):
+                return self._mock_json_response(bm_broken)
+            if url.endswith("/static/wox.png"):
+                resp = MagicMock()
+                resp.headers.get_content_type.return_value = "image/png"
+                resp.read.return_value = png_bytes
+                resp.__enter__.return_value = resp
+                resp.__exit__.return_value = None
+                return resp
+            raise urllib.error.URLError("favicon unreachable")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            restored_ok = await plugin.restore_query_result(
+                self.ctx,
+                RestoreQueryResultRequest(
+                    identity_key="bookmark:77",
+                    data={"kind": "bookmark", "id": "77", "url": "https://woxlauncher.com"},
+                    title="Wox Launcher",
+                    sub_title="",
+                    icon=WoxImage.new_svg(self.mod.LINKDING_ICON_SVG),
+                    env=QueryEnv(active_window_title="", active_browser_url=""),
+                ),
+            )
+            restored_broken = await plugin.restore_query_result(
+                self.ctx,
+                RestoreQueryResultRequest(
+                    identity_key="bookmark:78",
+                    data={"kind": "bookmark", "id": "78", "url": "https://broken.example.com"},
+                    title="Broken Icon",
+                    sub_title="",
+                    icon=WoxImage.new_svg(self.mod.LINKDING_ICON_SVG),
+                    env=QueryEnv(active_window_title="", active_browser_url=""),
+                ),
+            )
+
+        self.assertIsNotNone(restored_ok)
+        self.assertEqual(restored_ok.icon.image_type, WoxImageType.BASE64)
+        self.assertTrue(restored_ok.icon.image_data.startswith("data:image/png;base64,"))
+
+        self.assertIsNotNone(restored_broken)
+        self.assertEqual(restored_broken.icon.image_type, WoxImageType.SVG)
+        self.assertEqual(restored_broken.icon.image_data, self.mod.LINKDING_ICON_SVG)
+
+    async def test_in_flight_disk_cache_write_does_not_resurrect_after_setting_change(self):
+        import tempfile
+        import threading
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.mock_api.cache_folder = tmp_dir
+            plugin = self.mod.LinkdingPlugin(auto_sync=False)
+            await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+            bookmarks = [
+                {
+                    "id": 10,
+                    "url": "https://docs.python.org",
+                    "title": "Python Docs",
+                    "tag_names": ["python"],
+                    "date_added": "2026-12-01T00:00:00Z",
+                    "date_modified": "2026-12-02T00:00:00Z",
+                }
+            ]
+            cache_file = Path(tmp_dir) / "bookmark_index.json"
+            dump_entered = threading.Event()
+            allow_dump = threading.Event()
+            real_dumps = json.dumps
+
+            def paused_dumps(obj, *args, **kwargs):
+                if isinstance(obj, dict) and obj.get("linkding_url") == "https://linkding.example.com":
+                    dump_entered.set()
+                    allow_dump.wait(timeout=2)
+                return real_dumps(obj, *args, **kwargs)
+
+            with (
+                patch(
+                    "urllib.request.urlopen",
+                    return_value=self._mock_json_response({"count": 1, "next": None, "results": bookmarks}),
+                ),
+                patch.object(self.mod.json, "dumps", side_effect=paused_dumps),
+            ):
+                sync_task = asyncio.create_task(plugin.sync_index(force_full=True))
+                self.assertTrue(await asyncio.to_thread(dump_entered.wait, 2))
+                await self.mock_api.setting_changed_callbacks[0](self.ctx, "linkding_url", "https://other.example.com")
+                allow_dump.set()
+                await sync_task
+
+            self.assertFalse(cache_file.exists())
+
 
 class TestWox252MediumPriorityFeatures(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
