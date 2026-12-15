@@ -3,8 +3,8 @@
 #   "Name": "i18n:plugin_name",
 #   "Description": "i18n:plugin_desc",
 #   "Author": "Myraxion",
-#   "Version": "1.3.0",
-#   "MinWoxVersion": "2.4.2",
+#   "Version": "1.4.0",
+#   "MinWoxVersion": "2.5.2",
 #   "Runtime": "PYTHON",
 #   "Icon": "svg:<svg clip-rule=\"evenodd\" fill-rule=\"evenodd\" height=\"512\" stroke-linejoin=\"round\" stroke-miterlimit=\"1.5\" viewBox=\"0 0 512 512\" width=\"512\" xmlns=\"http://www.w3.org/2000/svg\"><circle cx=\"255.0164\" cy=\"254.9236\" fill=\"#5856e0\" r=\"224.78528\" stroke-width=\"1.18\"/><g fill=\"none\" stroke=\"#fff\" stroke-width=\"31.25\"><path d=\"m1244.39 1293.95v199.64s-.81 67.89 74.9 68.88c75.98.99 74.88-68.88 74.88-68.88v-199.64\" transform=\"matrix(.70710678 .70710678 -.70710678 .70710678 284.139117 -1684.198509)\"/><path d=\"m1244.39 1293.95v199.64s-.81 67.89 74.9 68.88c75.98.99 74.88-68.88 74.88-68.88v-199.64\" transform=\"matrix(-.70957074 -.70463421 .70463421 -.70957074 235.113139 2195.434643)\"/></g></svg>",
 #   "TriggerKeywords": ["ld"],
@@ -62,7 +62,16 @@
 #       "selection_press_enter_to_edit": "No bookmarks found · Press Enter to edit search terms",
 #       "selection_action_expand": "Expand Bookmark List",
 #       "toolbar_tags_found": "{count} tags found",
-#       "toolbar_bookmarks_found": "{count} bookmarks found"
+#       "toolbar_bookmarks_found": "{count} bookmarks found",
+#       "result_action_save_to_linkding": "Save to Linkding",
+#       "result_action_tags_label": "Tags",
+#       "result_action_tags_tooltip": "Optional space-separated tags (e.g. dev python)",
+#       "result_action_title_label": "Title",
+#       "result_action_title_tooltip": "Optional title (leave empty to auto-fetch)",
+#       "notify_bookmark_exists": "Bookmark already exists",
+#       "tool_search_bookmarks_desc": "Search bookmarks in Linkding by keywords or #tags",
+#       "tool_list_tags_desc": "List bookmark tags in Linkding, optionally filtered by prefix",
+#       "tool_save_bookmark_desc": "Save a URL to Linkding with optional title and tags (merges tags if URL already exists)"
 #     },
 #     "zh_CN": {
 #       "plugin_name": "Linkding",
@@ -111,7 +120,16 @@
 #       "selection_press_enter_to_edit": "未找到书签 · 按回车修改搜索词",
 #       "selection_action_expand": "展开书签列表",
 #       "toolbar_tags_found": "共 {count} 个标签",
-#       "toolbar_bookmarks_found": "共 {count} 个书签"
+#       "toolbar_bookmarks_found": "共 {count} 个书签",
+#       "result_action_save_to_linkding": "保存到 Linkding",
+#       "result_action_tags_label": "标签",
+#       "result_action_tags_tooltip": "可选，空格分隔的标签（如 dev python）",
+#       "result_action_title_label": "标题",
+#       "result_action_title_tooltip": "可选，留空则由 Linkding 自动抓取",
+#       "notify_bookmark_exists": "书签已存在",
+#       "tool_search_bookmarks_desc": "按关键词或 #标签 搜索 Linkding 中的书签",
+#       "tool_list_tags_desc": "列出 Linkding 中的书签标签，支持按前缀过滤",
+#       "tool_save_bookmark_desc": "将 URL 保存到 Linkding，支持可选标题和标签（若已存在则合并标签）"
 #     }
 #   },
 #   "SettingDefinitions": [
@@ -132,7 +150,7 @@
 #       "IsPlatformSpecific": false
 #     },
 #     {
-#       "Type": "textbox",
+#       "Type": "password",
 #       "Value": {
 #         "Key": "api_token",
 #         "Label": "i18n:setting_api_token_label",
@@ -203,6 +221,7 @@ Single-file Python SDK plugin integrating Wox launcher with Linkding.
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 import asyncio
 import base64
@@ -210,6 +229,7 @@ import gzip
 import http.client
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -224,19 +244,37 @@ from wox_plugin import (
     Context,
     CopyParams,
     CopyType,
+    InvokePluginToolHandlerOption,
+    InvokePluginToolHandlerResult,
     Plugin,
     PluginInitParams,
+    PluginToolAnnotations,
+    PluginToolDescriptor,
+    PluginToolError,
     PublicAPI,
     Query,
     QueryLayout,
     QueryResponse,
+    QueryResultPayload,
+    QueryResultRestore,
     QueryType,
+    RegisterPluginToolOption,
+    RegisterResultActionOption,
+    RestoreQueryResultRequest,
     Result,
     ResultAction,
+    ResultActionDescriptor,
+    ResultActionMatcher,
+    ResultActionType,
+    ResultFormActionContext,
+    ResultPayloadType,
     ResultTail,
     ResultTailTextCategory,
     ResultTailType,
     SelectionType,
+    ShowToastMsgOption,
+    ToastMsgAction,
+    ToastMsgActionContext,
     ToolbarMsg,
     UpdatableResult,
     WoxImage,
@@ -245,6 +283,7 @@ from wox_plugin import (
     WoxPreviewListData,
     WoxPreviewListItem,
     WoxPreviewType,
+    create_textbox_setting,
 )
 
 LINKDING_ICON_SVG = (
@@ -259,7 +298,7 @@ LINKDING_ICON_SVG = (
     '</g></svg>'
 )
 
-USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wox.Plugin.Linkding/1.3.0"
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Wox.Plugin.Linkding/1.4.0"
 
 _logger = logging.getLogger(__name__)
 _ActionCallback = Callable[[Context, ActionContext], Awaitable[None]]
@@ -406,6 +445,12 @@ ACTION_OPEN_SVG = (
     'stroke-linecap="round" stroke-linejoin="round">'
     '<path d="M14 5h5v5M19 5l-9 9"/>'
     '<path d="M13 7H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2v-7"/></svg>'
+)
+ACTION_ADD_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" '
+    'fill="none" stroke="var(--wox-theme-icon-color)" stroke-width="2" '
+    'stroke-linecap="round" stroke-linejoin="round">'
+    '<path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>'
 )
 
 
@@ -655,6 +700,32 @@ class _IndexedBookmark:
             data["favicon_url"] = self.favicon_url
         return data
 
+    def to_cache_dict(self) -> dict[str, Any]:
+        data = self.to_dict()
+        if self.date_added:
+            data["date_added"] = self.date_added
+        if self.date_modified:
+            data["date_modified"] = self.date_modified
+        if self.extra_lower:
+            data["extra_lower"] = self.extra_lower
+        return data
+
+    @classmethod
+    def from_cache_dict(cls, data: dict[str, Any]) -> "_IndexedBookmark":
+        obj = cls.__new__(cls)
+        obj.bm_id = data.get("id")
+        obj.url = data.get("url") or ""
+        obj.title = data.get("title") or ""
+        obj.favicon_url = data.get("favicon_url") or ""
+        raw_tags = data.get("tag_names") or []
+        obj.tag_names = tuple(sys.intern(t) for t in raw_tags if t)
+        obj.date_added = data.get("date_added") or ""
+        obj.date_modified = data.get("date_modified") or ""
+        obj.title_lower = obj.title.lower()
+        obj.url_lower = obj.url.lower()
+        obj.extra_lower = data.get("extra_lower") or ""
+        return obj
+
 
 class _BookmarkStore:
     """Unified bookmark & tag store combining a background-synced local index with cached remote fallback."""
@@ -667,8 +738,12 @@ class _BookmarkStore:
     BOOKMARK_CACHE_TTL: float = 30.0
     BOOKMARK_CACHE_MAX_SIZE: int = 128
 
+    CACHE_FILENAME: str = "bookmark_index.json"
+    CACHE_SCHEMA_VERSION: int = 1
+
     def __init__(self, *, auto_sync: bool = True) -> None:
         self._auto_sync: bool = auto_sync
+        self._cache_dir: str = ""
         self._url: str = ""
         self._token: str = ""
         self._by_key: dict[Any, _IndexedBookmark] = {}
@@ -689,13 +764,94 @@ class _BookmarkStore:
         self._bookmark_cache: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
         self._bookmark_cache_version: int = 0
 
+    def set_cache_dir(self, cache_dir: str) -> None:
+        self._cache_dir = cache_dir.strip() if cache_dir else ""
+
+    def _cache_file_path(self) -> Path | None:
+        if not self._cache_dir:
+            return None
+        return Path(self._cache_dir) / self.CACHE_FILENAME
+
+    def clear_disk_cache(self) -> None:
+        path = self._cache_file_path()
+        if path is None:
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            _logger.debug("Failed to remove local index cache: %s", exc)
+
+    def _load_disk_cache(self, expected_url: str) -> bool:
+        path = self._cache_file_path()
+        if path is None or not path.is_file():
+            return False
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            _logger.debug("Failed to read local index cache: %s", exc)
+            return False
+        if not isinstance(raw, dict):
+            return False
+        if raw.get("version") != self.CACHE_SCHEMA_VERSION or raw.get("linkding_url") != expected_url:
+            return False
+        bookmarks_data = raw.get("bookmarks")
+        if not isinstance(bookmarks_data, list):
+            return False
+
+        entries_by_key: dict[Any, _IndexedBookmark] = {}
+        for item in bookmarks_data:
+            if not isinstance(item, dict):
+                continue
+            entry = _IndexedBookmark.from_cache_dict(item)
+            key = ("id", entry.bm_id) if entry.bm_id is not None else ("url", entry.url)
+            entries_by_key[key] = entry
+
+        entries, tag_to_indices, all_tags, by_url, max_modified = self._build_state(entries_by_key)
+        self._by_key = entries_by_key
+        self._entries = entries
+        self._tag_to_indices = tag_to_indices
+        self._all_tags = all_tags
+        self._by_url = by_url
+        self._ready = True
+        self._last_sync_time = float(raw.get("last_sync_time") or 0.0)
+        self._last_full_sync_time = float(raw.get("last_full_sync_time") or 0.0)
+        self._last_modified_iso = str(raw.get("last_modified_iso") or max_modified or "")
+        return True
+
+    def _build_cache_payload(self) -> dict[str, Any]:
+        return {
+            "version": self.CACHE_SCHEMA_VERSION,
+            "linkding_url": self._url,
+            "last_sync_time": self._last_sync_time,
+            "last_full_sync_time": self._last_full_sync_time,
+            "last_modified_iso": self._last_modified_iso,
+            "bookmarks": [entry.to_cache_dict() for entry in self._entries],
+        }
+
+    def _write_cache_file(self, payload: dict[str, Any]) -> None:
+        path = self._cache_file_path()
+        if path is None:
+            return
+        tmp_path = path.with_suffix(".tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            _logger.debug("Failed to write local index cache: %s", exc)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def configure(self, url: str, token: str, *, trigger_sync: bool = False) -> None:
         self._invalidate_data_caches(include_tags=True)
         self._invalidate_index()
         self._url = url
         self._token = token
+        loaded = bool(url and token and self._load_disk_cache(url))
         if trigger_sync and self._auto_sync:
-            self._schedule_sync(force_full=True)
+            self._schedule_sync(force_full=not loaded)
 
     def invalidate_search_cache(self) -> None:
         self._invalidate_data_caches(include_tags=False)
@@ -741,6 +897,8 @@ class _BookmarkStore:
         if is_full:
             self._last_full_sync_time = sync_time
         self._last_modified_iso = max_modified or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if self._cache_dir:
+            await asyncio.to_thread(self._write_cache_file, self._build_cache_payload())
         return True
 
     async def wait_for_sync(self) -> bool | None:
@@ -817,6 +975,21 @@ class _BookmarkStore:
         check_data = await asyncio.to_thread(self._fetch_json_http, req)
         return check_data.get("bookmark")
 
+    async def find_bookmark_by_id(self, bm_id: int) -> dict[str, Any] | None:
+        self._ensure_index_fresh()
+        if self._ready:
+            hit = self._by_key.get(("id", bm_id))
+            if hit is not None:
+                return hit.to_dict()
+
+        req = self._create_request(f"{self._url}/api/bookmarks/{bm_id}/")
+        try:
+            return await asyncio.to_thread(self._fetch_json_http, req)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+
     async def save_bookmark(self, url: str, tags: list[str], title: str = "") -> dict[str, Any]:
         body: dict[str, Any] = {"url": url, "tag_names": tags}
         if title:
@@ -838,6 +1011,8 @@ class _BookmarkStore:
                 "tag_names": created.get("tag_names") if created.get("tag_names") is not None else list(tags),
             }
             self._upsert_local(merged)
+            if self._cache_dir:
+                await asyncio.to_thread(self._write_cache_file, self._build_cache_payload())
         return created
 
     def _invalidate_data_caches(self, *, include_tags: bool = True) -> None:
@@ -1115,10 +1290,15 @@ class LinkdingPlugin(Plugin):
         await self.api.on_setting_changed(ctx, self._on_setting_changed)
         await self.api.on_leave_plugin_query(ctx, self._on_leave_plugin_query)
 
+        cache_dir = await self.api.get_cache_folder(ctx)
+        self._store.set_cache_dir(cache_dir or "")
+
         for key in ("linkding_url", "api_token", "max_results"):
             self._apply_setting(key, await self.api.get_setting(ctx, key))
 
         self._store.configure(self.linkding_url, self.api_token, trigger_sync=True)
+        await self._register_cross_plugin_actions(ctx)
+        await self._register_plugin_tools(ctx)
 
     async def _on_leave_plugin_query(self, ctx: Context) -> None:
         self._end_query()
@@ -1156,6 +1336,7 @@ class LinkdingPlugin(Plugin):
         self._apply_setting(key, value)
         if key in ("linkding_url", "api_token"):
             self._favicons.clear()
+            self._store.clear_disk_cache()
             self._store.configure(self.linkding_url, self.api_token, trigger_sync=True)
         elif key == "max_results":
             self._store.invalidate_search_cache()
@@ -1256,13 +1437,21 @@ class LinkdingPlugin(Plugin):
     ) -> Result:
         bookmark_id = bookmark.get("id")
         url = bookmark.get("url", "")
+        title = bookmark.get("title") or bookmark.get("website_title") or url
         tags = " ".join(f"#{tag}" for tag in bookmark.get("tag_names") or [])
+        identity = f"bookmark:{bookmark_id}" if bookmark_id is not None else f"bookmark:{url}"
+        restore_data: dict[str, str] = {"kind": "bookmark", "url": url}
+        if bookmark_id is not None:
+            restore_data["id"] = str(bookmark_id)
         return Result(
-            id=f"bookmark:{bookmark_id}" if bookmark_id is not None else f"bookmark:{url}",
-            title=bookmark.get("title") or bookmark.get("website_title") or url,
+            id=identity,
+            identity_key=identity,
+            title=title,
             sub_title=f"{url} · {tags}" if tags else url,
             icon=self._bookmark_icon(bookmark),
             score=score,
+            payloads=[QueryResultPayload(type=ResultPayloadType.URL, url=url, title=title)],
+            restore=QueryResultRestore(data=restore_data, dynamic=False),
             actions=[
                 ResultAction(
                     name="i18n:action_open_url", icon=WoxImage.new_svg(LINKDING_ICON_SVG),
@@ -1478,15 +1667,37 @@ class LinkdingPlugin(Plugin):
                 result.preview = await self._url_preview(ctx, template_key, url, tags, title)
         return QueryResponse(results=[result], layout=layout)
 
+    def _create_toast_open_url_action(self, target_url: str) -> Callable[[Context, ToastMsgActionContext], Awaitable[None]]:
+        async def _action(ctx: Context, action_ctx: ToastMsgActionContext) -> None:
+            webbrowser.open(target_url)
+
+        return _action
+
+    async def _show_save_toast(self, ctx: Context, key: str, target_url: str) -> None:
+        msg = await self.api.get_translation(ctx, key)
+        web_search_url = f"{self.linkding_url}/bookmarks?q={urllib.parse.quote(target_url)}"
+        await self.api.show_toast_msg(
+            ctx,
+            ShowToastMsgOption(
+                title="i18n:plugin_name",
+                message=f"{msg}: {target_url}",
+                action=ToastMsgAction(
+                    name="i18n:action_open_in_linkding",
+                    action=self._create_toast_open_url_action(web_search_url),
+                ),
+            ),
+        )
+
     def _create_save_bookmark_action(self, target_url: str, tags: list[str], title: str = "") -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
             try:
                 await self._store.save_bookmark(target_url, tags, title=title)
-                msg = await self.api.get_translation(ctx, "notify_bookmark_created")
-                await self.api.notify(ctx, f"{msg}: {target_url}")
+                await self._show_save_toast(ctx, "notify_bookmark_created", target_url)
             except Exception as e:
-                msg = await self.api.get_translation(ctx, "notify_bookmark_failed")
-                await self.api.notify(ctx, f"{msg}: {e}")
+                await self.api.show_toast_msg(
+                    ctx,
+                    ShowToastMsgOption(title="i18n:notify_bookmark_failed", message=str(e)),
+                )
 
         return _action
 
@@ -1553,15 +1764,6 @@ class LinkdingPlugin(Plugin):
         results: list[Result] = []
         total_matching = len(matching_tags)
         for index, tag in enumerate(matching_tags[: self.max_results]):
-            actions = [
-                ResultAction(
-                    name="i18n:tag_action_select",
-                    icon=WoxImage.new_svg(LINKDING_ICON_SVG),
-                    is_default=True,
-                    prevent_hide_after_action=True,
-                    action=self._create_select_tag_action(tag, trigger, raw_prefix),
-                ),
-            ]
             tails: list[ResultTail] = []
             if is_cooccurring and tag in tag_counts:
                 tails.append(
@@ -1573,20 +1775,40 @@ class LinkdingPlugin(Plugin):
                 )
 
             tag_score = float(tag_counts.get(tag, 0)) if is_cooccurring else float(total_matching - index)
-
             results.append(
-                Result(
-                    id=f"tag:{tag}",
-                    title=f"#{tag}",
-                    sub_title="",
-                    icon=WoxImage.new_svg(LINKDING_ICON_SVG),
-                    tails=tails,
-                    score=tag_score,
-                    actions=actions,
-                )
+                self._tag_result(tag, trigger, raw_prefix=raw_prefix, tails=tails, score=tag_score)
             )
 
         return QueryResponse(results=results)
+
+    def _tag_result(
+        self,
+        tag: str,
+        trigger: str,
+        *,
+        raw_prefix: str = "",
+        tails: list[ResultTail] | None = None,
+        score: float = 0.0,
+    ) -> Result:
+        return Result(
+            id=f"tag:{tag}",
+            identity_key=f"tag:{tag}",
+            title=f"#{tag}",
+            sub_title="",
+            icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+            tails=tails or [],
+            score=score,
+            restore=QueryResultRestore(data={"kind": "tag", "tag": tag}, dynamic=False),
+            actions=[
+                ResultAction(
+                    name="i18n:tag_action_select",
+                    icon=WoxImage.new_svg(LINKDING_ICON_SVG),
+                    is_default=True,
+                    prevent_hide_after_action=True,
+                    action=self._create_select_tag_action(tag, trigger, raw_prefix),
+                ),
+            ],
+        )
 
     def _create_select_tag_action(self, tag: str, trigger_keyword: str, raw_prefix: str = "") -> _ActionCallback:
         async def _action(ctx: Context, action_ctx: ActionContext) -> None:
@@ -1599,6 +1821,288 @@ class LinkdingPlugin(Plugin):
             )
 
         return _action
+
+    async def restore_query_result(self, ctx: Context, request: RestoreQueryResultRequest) -> Result | None:
+        kind = request.data.get("kind")
+        if kind == "tag":
+            tag = (request.data.get("tag") or "").strip()
+            if not tag:
+                return None
+            return self._tag_result(tag, self.DEFAULT_TRIGGER_KEYWORD)
+
+        if kind == "bookmark":
+            if not self.linkding_url or not self.api_token:
+                return None
+            bm_id_raw = request.data.get("id")
+            url = (request.data.get("url") or "").strip()
+            bookmark: dict[str, Any] | None = None
+            if bm_id_raw and bm_id_raw.isdigit():
+                bookmark = await self._store.find_bookmark_by_id(int(bm_id_raw))
+            elif url:
+                bookmark = await self._store.find_bookmark_by_url(url)
+            if bookmark is None:
+                return None
+            bm_url = bookmark.get("url") or url
+            web_search_url = f"{self.linkding_url}/bookmarks?q={urllib.parse.quote(bm_url)}"
+            return self._bookmark_result(bookmark, web_search_url)
+
+        return None
+
+    async def _save_or_merge_bookmark(
+        self, url: str, tags: list[str], title: str = "",
+    ) -> tuple[dict[str, Any], bool]:
+        clean_tags: list[str] = []
+        seen_lower: set[str] = set()
+        for raw_tag in tags:
+            tag = raw_tag.lstrip("#").strip()
+            if tag and tag.lower() not in seen_lower:
+                seen_lower.add(tag.lower())
+                clean_tags.append(tag)
+        clean_title = title.strip()
+
+        existing = await self._store.find_bookmark_by_url(url)
+        if existing is not None:
+            existing_tags = list(existing.get("tag_names") or [])
+            existing_lower = {t.lower() for t in existing_tags}
+            new_tags = [t for t in clean_tags if t.lower() not in existing_lower]
+            existing_title = (existing.get("title") or "").strip()
+            if not new_tags and (not clean_title or clean_title == existing_title):
+                return existing, False
+            merged_tags = existing_tags + new_tags
+            merged_title = clean_title or existing_title
+            saved = await self._store.save_bookmark(url, merged_tags, title=merged_title)
+            return saved, True
+
+        saved = await self._store.save_bookmark(url, clean_tags, title=clean_title)
+        return saved, True
+
+    async def _register_cross_plugin_actions(self, ctx: Context) -> None:
+        reg = await self.api.register_result_action(
+            ctx,
+            RegisterResultActionOption(
+                action=ResultActionDescriptor(
+                    id="save_to_linkding",
+                    name="i18n:result_action_save_to_linkding",
+                    type=ResultActionType.FORM,
+                    icon=WoxImage.new_svg(ACTION_ADD_SVG),
+                    search_aliases=["linkding", "bookmark", "save"],
+                    matcher=ResultActionMatcher(
+                        types=[ResultPayloadType.URL],
+                        url_schemes=["http", "https"],
+                    ),
+                    form=[
+                        create_textbox_setting(
+                            key="tags",
+                            label="i18n:result_action_tags_label",
+                            tooltip="i18n:result_action_tags_tooltip",
+                        ),
+                        create_textbox_setting(
+                            key="title",
+                            label="i18n:result_action_title_label",
+                            tooltip="i18n:result_action_title_tooltip",
+                        ),
+                    ],
+                ),
+                on_submit=self._on_cross_plugin_save_submit,
+            ),
+        )
+        if not reg.success:
+            _logger.warning("Failed to register cross-plugin result action: %s", reg.err_msg)
+
+    async def _on_cross_plugin_save_submit(self, ctx: Context, subject: ResultFormActionContext) -> None:
+        target_url = (subject.payload.url or "").strip()
+        if not target_url:
+            return
+        if not self.linkding_url:
+            await self.api.show_toast_msg(ctx, ShowToastMsgOption(message="i18n:setting_linkding_url_required"))
+            return
+        if not self.api_token:
+            await self.api.show_toast_msg(ctx, ShowToastMsgOption(message="i18n:setting_api_token_required"))
+            return
+
+        tags = (subject.values.get("tags") or "").split()
+        title = (subject.values.get("title") or "").strip()
+        try:
+            _, updated = await self._save_or_merge_bookmark(target_url, tags, title=title)
+            key = "notify_bookmark_created" if updated else "notify_bookmark_exists"
+            await self._show_save_toast(ctx, key, target_url)
+        except Exception as exc:
+            await self.api.show_toast_msg(
+                ctx,
+                ShowToastMsgOption(title="i18n:notify_bookmark_failed", message=str(exc)),
+            )
+
+    @staticmethod
+    def _tool_bookmark_payload(bookmark: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": bookmark.get("id"),
+            "url": bookmark.get("url") or "",
+            "title": bookmark.get("title") or bookmark.get("website_title") or bookmark.get("url") or "",
+            "tag_names": list(bookmark.get("tag_names") or []),
+        }
+
+    async def _register_plugin_tools(self, ctx: Context) -> None:
+        bookmark_schema = {
+            "type": "object",
+            "properties": {
+                "id": {"type": ["integer", "null"]},
+                "url": {"type": "string"},
+                "title": {"type": "string"},
+                "tag_names": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["url", "title", "tag_names"],
+        }
+        tools = [
+            RegisterPluginToolOption(
+                tool=PluginToolDescriptor(
+                    name="search_bookmarks",
+                    description="i18n:tool_search_bookmarks_desc",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string", "description": "Search keywords or #tag filters"},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        },
+                        "additionalProperties": False,
+                    },
+                    output_schema={
+                        "type": "object",
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "bookmarks": {"type": "array", "items": bookmark_schema},
+                        },
+                        "required": ["count", "bookmarks"],
+                    },
+                    annotations=PluginToolAnnotations(
+                        read_only=True, destructive=False, idempotent=True, requires_ui=False,
+                    ),
+                ),
+                handler=self._tool_search_bookmarks,
+            ),
+            RegisterPluginToolOption(
+                tool=PluginToolDescriptor(
+                    name="list_tags",
+                    description="i18n:tool_list_tags_desc",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "prefix": {"type": "string", "description": "Optional case-insensitive tag prefix"},
+                        },
+                        "additionalProperties": False,
+                    },
+                    output_schema={
+                        "type": "object",
+                        "properties": {
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["tags"],
+                    },
+                    annotations=PluginToolAnnotations(
+                        read_only=True, destructive=False, idempotent=True, requires_ui=False,
+                    ),
+                ),
+                handler=self._tool_list_tags,
+            ),
+            RegisterPluginToolOption(
+                tool=PluginToolDescriptor(
+                    name="save_bookmark",
+                    description="i18n:tool_save_bookmark_desc",
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string", "minLength": 1},
+                            "title": {"type": "string"},
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["url"],
+                        "additionalProperties": False,
+                    },
+                    output_schema={
+                        "type": "object",
+                        "properties": {
+                            "created_or_updated": {"type": "boolean"},
+                            "bookmark": bookmark_schema,
+                        },
+                        "required": ["created_or_updated", "bookmark"],
+                    },
+                    annotations=PluginToolAnnotations(
+                        read_only=False, destructive=False, idempotent=True, requires_ui=False,
+                    ),
+                ),
+                handler=self._tool_save_bookmark,
+            ),
+        ]
+        for option in tools:
+            res = await self.api.register_plugin_tool(ctx, option)
+            if res.error is not None:
+                _logger.warning("Failed to register plugin tool %s: %s", option.tool.name, res.error.message)
+
+    def _require_configured_error(self) -> InvokePluginToolHandlerResult | None:
+        if not self.linkding_url or not self.api_token:
+            return InvokePluginToolHandlerResult(
+                error=PluginToolError(
+                    code="NOT_CONFIGURED",
+                    message="Linkding URL and API token must be configured",
+                )
+            )
+        return None
+
+    async def _tool_search_bookmarks(
+        self, ctx: Context, option: InvokePluginToolHandlerOption,
+    ) -> InvokePluginToolHandlerResult:
+        if err := self._require_configured_error():
+            return err
+        query_text = str(option.arguments.get("query") or "")
+        raw_limit = option.arguments.get("limit")
+        limit = int(raw_limit) if raw_limit is not None else self.max_results
+        try:
+            resp = await self._store.search_bookmarks(query_text, limit)
+        except Exception as exc:
+            return InvokePluginToolHandlerResult(
+                error=PluginToolError(code="EXECUTION_FAILED", message=str(exc))
+            )
+        bookmarks = [self._tool_bookmark_payload(bm) for bm in resp.get("results", [])]
+        return InvokePluginToolHandlerResult(
+            output={"count": int(resp.get("count", len(bookmarks))), "bookmarks": bookmarks}
+        )
+
+    async def _tool_list_tags(
+        self, ctx: Context, option: InvokePluginToolHandlerOption,
+    ) -> InvokePluginToolHandlerResult:
+        if err := self._require_configured_error():
+            return err
+        prefix = str(option.arguments.get("prefix") or "").strip().lower()
+        try:
+            tags = await self._store.get_tags()
+        except Exception as exc:
+            return InvokePluginToolHandlerResult(
+                error=PluginToolError(code="EXECUTION_FAILED", message=str(exc))
+            )
+        if prefix:
+            tags = [t for t in tags if t.lower().startswith(prefix)]
+        return InvokePluginToolHandlerResult(output={"tags": tags})
+
+    async def _tool_save_bookmark(
+        self, ctx: Context, option: InvokePluginToolHandlerOption,
+    ) -> InvokePluginToolHandlerResult:
+        if err := self._require_configured_error():
+            return err
+        url = str(option.arguments.get("url") or "").strip()
+        title = str(option.arguments.get("title") or "").strip()
+        raw_tags = option.arguments.get("tags") or []
+        tags = [str(t) for t in raw_tags]
+        try:
+            saved, updated = await self._save_or_merge_bookmark(url, tags, title=title)
+        except Exception as exc:
+            return InvokePluginToolHandlerResult(
+                error=PluginToolError(code="EXECUTION_FAILED", message=str(exc))
+            )
+        return InvokePluginToolHandlerResult(
+            output={
+                "created_or_updated": updated,
+                "bookmark": self._tool_bookmark_payload(saved),
+            }
+        )
 
 
 plugin = LinkdingPlugin()

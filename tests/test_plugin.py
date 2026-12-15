@@ -6,14 +6,22 @@ from pathlib import Path
 from wox_plugin import (
     Context,
     PluginInitParams,
+    PluginToolError,
     Query,
     QueryLayout,
     QueryResponse,
     QueryType,
+    RegisterPluginToolResult,
+    RegisterResultActionResult,
+    RestoreQueryResultRequest,
     Result,
+    ResultActionSource,
+    ResultFormActionContext,
+    ResultPayloadType,
     ResultTail,
     ResultTailType,
     SelectionType,
+    ShowToastMsgResult,
     WoxImage,
     WoxImageType,
     WoxPreview,
@@ -21,7 +29,9 @@ from wox_plugin import (
     WoxPreviewListItem,
     WoxPreviewType,
 )
+from wox_plugin.models.plugin_tool import InvokePluginToolHandlerOption
 from wox_plugin.models.query import QueryEnv, Selection
+from wox_plugin.models.result_action import QueryResultPayload
 
 
 class MockPublicAPI:
@@ -33,6 +43,10 @@ class MockPublicAPI:
         self.translations = extract_header_metadata(plugin_file)["I18n"]["en_US"].copy()
         self.copied_params = []
         self.notifications = []
+        self.toast_messages = []
+        self.cache_folder = ""
+        self.registered_result_actions = {}
+        self.registered_plugin_tools = {}
         self.changed_queries = []
         self.leave_plugin_query_callbacks = []
         self.toolbar_messages = []
@@ -87,6 +101,23 @@ class MockPublicAPI:
     async def notify(self, ctx: Context, message: str) -> None:
         self.notifications.append(message)
 
+    async def show_toast_msg(self, ctx: Context, option):
+        self.toast_messages.append(option)
+        parts = [p for p in (option.title, option.message) if p]
+        self.notifications.append(": ".join(parts))
+        return ShowToastMsgResult(success=True)
+
+    async def get_cache_folder(self, ctx: Context) -> str:
+        return self.cache_folder
+
+    async def register_result_action(self, ctx: Context, option):
+        self.registered_result_actions[option.action.id] = option
+        return RegisterResultActionResult(success=True)
+
+    async def register_plugin_tool(self, ctx: Context, option):
+        self.registered_plugin_tools[option.tool.name] = option
+        return RegisterPluginToolResult()
+
     async def change_query(self, ctx: Context, param) -> None:
         self.changed_queries.append(param)
 
@@ -136,7 +167,7 @@ class TestPluginMetadata(unittest.TestCase):
         meta = extract_header_metadata(self.plugin_path)
 
         # Basic metadata
-        self.assertEqual(meta.get("MinWoxVersion"), "2.4.2")
+        self.assertEqual(meta.get("MinWoxVersion"), "2.5.2")
         self.assertEqual(meta.get("Runtime"), "PYTHON")
         self.assertEqual(meta.get("TriggerKeywords"), ["ld"])
         self.assertTrue(meta.get("Id"), "Plugin Id must be present")
@@ -169,7 +200,7 @@ class TestPluginMetadata(unittest.TestCase):
 
         # api_token validators
         token_setting = setting_defs["api_token"]
-        self.assertEqual(token_setting.get("Type"), "textbox")
+        self.assertEqual(token_setting.get("Type"), "password")
         token_validators = [v.get("Type") for v in token_setting.get("Value", {}).get("Validators", [])]
         self.assertIn("not_empty", token_validators)
 
@@ -3990,6 +4021,342 @@ class TestLocalBookmarkIndex(unittest.IsolatedAsyncioTestCase):
         self.assertLess(t_tag_ms, 10.0)
         self.assertLess(t_co_ms, 15.0)
         self.assertLess(t_url_ms, 5.0)
+
+
+class TestWox252Features(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        import importlib.util
+        import sys
+
+        plugin_file = Path(__file__).resolve().parent.parent / "Wox.Plugin.Linkding.py"
+        spec = importlib.util.spec_from_file_location("linkding_plugin", plugin_file)
+        self.mod = importlib.util.module_from_spec(spec)
+        sys.modules["linkding_plugin"] = self.mod
+        spec.loader.exec_module(self.mod)
+        self.ctx = Context()
+        self.mock_api = MockPublicAPI({
+            "linkding_url": "https://linkding.example.com",
+            "api_token": "secret-token-123",
+            "max_results": "20",
+        })
+
+    @staticmethod
+    def _mock_json_response(payload):
+        import io
+        from unittest.mock import MagicMock
+
+        raw = json.dumps(payload).encode("utf-8")
+        resp = MagicMock()
+        resp.read.return_value = raw
+        resp.headers.get.return_value = None
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = lambda s, *args: None
+        return resp
+
+    @staticmethod
+    def _make_query(search: str, trigger_keyword: str = "ld") -> Query:
+        return Query(
+            id="q_test",
+            type=QueryType.INPUT,
+            raw_query=f"{trigger_keyword} {search}",
+            selection=Selection(),
+            env=QueryEnv(),
+            trigger_keyword=trigger_keyword,
+            command="",
+            search=search,
+        )
+
+    async def test_result_identity_payloads_and_restore(self):
+        from unittest.mock import patch
+        import urllib.error
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        bm_payload = {
+            "count": 1,
+            "results": [
+                {
+                    "id": 77,
+                    "url": "https://woxlauncher.com",
+                    "title": "Wox Launcher",
+                    "tag_names": ["launcher", "tools"],
+                    "date_added": "2026-12-10T00:00:00Z",
+                }
+            ],
+        }
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response(bm_payload)):
+            bm_res = await plugin.query(self.ctx, self._make_query("wox"))
+
+        self.assertEqual(len(bm_res.results), 1)
+        bm_item = bm_res.results[0]
+        self.assertEqual(bm_item.id, "bookmark:77")
+        self.assertEqual(bm_item.identity_key, "bookmark:77")
+        self.assertEqual(len(bm_item.payloads), 1)
+        self.assertEqual(bm_item.payloads[0].type, ResultPayloadType.URL)
+        self.assertEqual(bm_item.payloads[0].url, "https://woxlauncher.com")
+        self.assertEqual(bm_item.payloads[0].title, "Wox Launcher")
+        self.assertIsNotNone(bm_item.restore)
+        self.assertFalse(bm_item.restore.dynamic)
+        self.assertEqual(bm_item.restore.data, {"kind": "bookmark", "id": "77", "url": "https://woxlauncher.com"})
+
+        # Tag result carries identity_key and static restore
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response({"results": [{"name": "launcher"}]})):
+            tag_res = await plugin.query(self.ctx, self._make_query("#laun"))
+        tag_item = tag_res.results[0]
+        self.assertEqual(tag_item.identity_key, "tag:launcher")
+        self.assertIsNotNone(tag_item.restore)
+        self.assertEqual(tag_item.restore.data, {"kind": "tag", "tag": "launcher"})
+
+        # Restore tag
+        restored_tag = await plugin.restore_query_result(
+            self.ctx,
+            RestoreQueryResultRequest(
+                identity_key="tag:launcher",
+                data=tag_item.restore.data,
+                title="#launcher",
+                sub_title="",
+                icon=tag_item.icon,
+                env=QueryEnv(active_window_title="", active_browser_url=""),
+            ),
+        )
+        self.assertIsNotNone(restored_tag)
+        self.assertEqual(restored_tag.identity_key, "tag:launcher")
+
+        # Restore bookmark (live fetch)
+        with patch("urllib.request.urlopen", return_value=self._mock_json_response(bm_payload["results"][0])):
+            restored_bm = await plugin.restore_query_result(
+                self.ctx,
+                RestoreQueryResultRequest(
+                    identity_key="bookmark:77",
+                    data=bm_item.restore.data,
+                    title="Wox Launcher",
+                    sub_title="",
+                    icon=bm_item.icon,
+                    env=QueryEnv(active_window_title="", active_browser_url=""),
+                ),
+            )
+        self.assertIsNotNone(restored_bm)
+        self.assertEqual(restored_bm.identity_key, "bookmark:77")
+        self.assertEqual(restored_bm.payloads[0].url, "https://woxlauncher.com")
+
+        # Restore deleted bookmark (HTTP 404) returns None
+        err_404 = urllib.error.HTTPError("https://linkding.example.com/api/bookmarks/77/", 404, "Not Found", {}, None)
+        with patch("urllib.request.urlopen", side_effect=err_404):
+            deleted = await plugin.restore_query_result(
+                self.ctx,
+                RestoreQueryResultRequest(
+                    identity_key="bookmark:77",
+                    data=bm_item.restore.data,
+                    title="Wox Launcher",
+                    sub_title="",
+                    icon=bm_item.icon,
+                    env=QueryEnv(active_window_title="", active_browser_url=""),
+                ),
+            )
+        self.assertIsNone(deleted)
+
+        # Transient error (HTTP 500) propagates so Wox retains offline snapshot
+        err_500 = urllib.error.HTTPError("https://linkding.example.com/api/bookmarks/77/", 500, "Server Error", {}, None)
+        with patch("urllib.request.urlopen", side_effect=err_500):
+            with self.assertRaises(urllib.error.HTTPError):
+                await plugin.restore_query_result(
+                    self.ctx,
+                    RestoreQueryResultRequest(
+                        identity_key="bookmark:77",
+                        data=bm_item.restore.data,
+                        title="Wox Launcher",
+                        sub_title="",
+                        icon=bm_item.icon,
+                        env=QueryEnv(active_window_title="", active_browser_url=""),
+                    ),
+                )
+
+    async def test_local_index_cache_persists_across_restarts_and_clears_on_setting_change(self):
+        import tempfile
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            self.mock_api.cache_folder = tmp_dir
+            plugin1 = self.mod.LinkdingPlugin(auto_sync=True)
+            bookmarks = [
+                {
+                    "id": 10,
+                    "url": "https://docs.python.org",
+                    "title": "Python Docs",
+                    "tag_names": ["python", "docs"],
+                    "date_added": "2026-12-01T00:00:00Z",
+                    "date_modified": "2026-12-02T00:00:00Z",
+                }
+            ]
+            with patch(
+                "urllib.request.urlopen",
+                return_value=self._mock_json_response({"count": 1, "next": None, "results": bookmarks}),
+            ):
+                await plugin1.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+                self.assertTrue(await plugin1.wait_for_sync())
+
+            cache_file = Path(tmp_dir) / "bookmark_index.json"
+            self.assertTrue(cache_file.is_file())
+            cache_text = cache_file.read_text(encoding="utf-8")
+            self.assertNotIn("secret-token-123", cache_text)
+
+            # Second instance wakes up from disk cache without needing network for search
+            plugin2 = self.mod.LinkdingPlugin(auto_sync=False)
+            await plugin2.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+            with patch("urllib.request.urlopen", side_effect=AssertionError("Should serve from loaded disk cache")):
+                res = await plugin2.query(self.ctx, self._make_query("python"))
+            self.assertEqual([r.id for r in res.results], ["bookmark:10"])
+
+            # Changing linkding_url clears the disk cache
+            await self.mock_api.setting_changed_callbacks[0](self.ctx, "linkding_url", "https://other.example.com")
+            self.assertFalse(cache_file.exists())
+
+    async def test_cross_plugin_result_action_save_and_merge_tags(self):
+        from unittest.mock import patch
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        self.assertIn("save_to_linkding", self.mock_api.registered_result_actions)
+        reg = self.mock_api.registered_result_actions["save_to_linkding"]
+        self.assertEqual(reg.action.matcher.types, [ResultPayloadType.URL])
+        self.assertEqual(reg.action.matcher.url_schemes, ["http", "https"])
+
+        # 1. New URL -> check returns None, POST creates bookmark
+        calls = []
+
+        def fake_urlopen(req, timeout=10):
+            calls.append((req.get_method(), req.full_url, req.data))
+            if "/api/bookmarks/check/" in req.full_url:
+                return self._mock_json_response({"bookmark": None})
+            return self._mock_json_response({
+                "id": 99,
+                "url": "https://example.com/post",
+                "title": "My Post",
+                "tag_names": ["dev", "python"],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            await reg.on_submit(
+                self.ctx,
+                ResultFormActionContext(
+                    payload=QueryResultPayload(type=ResultPayloadType.URL, url="https://example.com/post"),
+                    source=ResultActionSource(plugin_id="clipboard", title="Clipboard"),
+                    values={"tags": "dev #python", "title": "My Post"},
+                ),
+            )
+
+        self.assertEqual([c[0] for c in calls], ["GET", "POST"])
+        post_body = json.loads(calls[1][2].decode("utf-8"))
+        self.assertEqual(post_body["tag_names"], ["dev", "python"])
+        self.assertEqual(post_body["title"], "My Post")
+        self.assertEqual(self.mock_api.toast_messages[-1].action.name, "i18n:action_open_in_linkding")
+
+        # 2. Existing URL with no new tags or title -> skips POST
+        calls.clear()
+
+        def existing_urlopen(req, timeout=10):
+            calls.append((req.get_method(), req.full_url, req.data))
+            if "/api/bookmarks/check/" in req.full_url:
+                return self._mock_json_response({
+                    "bookmark": {
+                        "id": 99,
+                        "url": "https://example.com/post",
+                        "title": "My Post",
+                        "tag_names": ["dev", "python"],
+                    }
+                })
+            return self._mock_json_response({
+                "id": 99,
+                "url": "https://example.com/post",
+                "title": "My Post",
+                "tag_names": ["dev", "python", "wox"],
+            })
+
+        with patch("urllib.request.urlopen", side_effect=existing_urlopen):
+            await reg.on_submit(
+                self.ctx,
+                ResultFormActionContext(
+                    payload=QueryResultPayload(type=ResultPayloadType.URL, url="https://example.com/post"),
+                    source=ResultActionSource(plugin_id="clipboard", title="Clipboard"),
+                    values={"tags": "dev", "title": ""},
+                ),
+            )
+            self.assertEqual([c[0] for c in calls], ["GET"])
+
+            # 3. Existing URL with a new tag -> merges tags instead of overwriting
+            calls.clear()
+            await reg.on_submit(
+                self.ctx,
+                ResultFormActionContext(
+                    payload=QueryResultPayload(type=ResultPayloadType.URL, url="https://example.com/post"),
+                    source=ResultActionSource(plugin_id="clipboard", title="Clipboard"),
+                    values={"tags": "wox", "title": ""},
+                ),
+            )
+        self.assertEqual([c[0] for c in calls], ["GET", "POST"])
+        merged_body = json.loads(calls[1][2].decode("utf-8"))
+        self.assertEqual(merged_body["tag_names"], ["dev", "python", "wox"])
+        self.assertEqual(merged_body["title"], "My Post")
+
+    async def test_plugin_tools_registration_and_execution(self):
+        from unittest.mock import patch
+
+        plugin = self.mod.LinkdingPlugin(auto_sync=False)
+        await plugin.init(self.ctx, PluginInitParams(api=self.mock_api, plugin_directory=str(Path.cwd())))
+
+        self.assertEqual(
+            set(self.mock_api.registered_plugin_tools.keys()),
+            {"search_bookmarks", "list_tags", "save_bookmark"},
+        )
+        for tool_opt in self.mock_api.registered_plugin_tools.values():
+            self.assertFalse(tool_opt.tool.annotations.requires_ui)
+
+        # search_bookmarks
+        search_tool = self.mock_api.registered_plugin_tools["search_bookmarks"]
+        with patch(
+            "urllib.request.urlopen",
+            return_value=self._mock_json_response({
+                "count": 1,
+                "results": [{"id": 5, "url": "https://a.test", "title": "Alpha", "tag_names": ["t1"]}],
+            }),
+        ):
+            res = await search_tool.handler(self.ctx, InvokePluginToolHandlerOption(arguments={"query": "alpha"}))
+        self.assertIsNone(res.error)
+        self.assertEqual(res.output["count"], 1)
+        self.assertEqual(res.output["bookmarks"][0]["url"], "https://a.test")
+
+        # list_tags with prefix
+        tags_tool = self.mock_api.registered_plugin_tools["list_tags"]
+        with patch(
+            "urllib.request.urlopen",
+            return_value=self._mock_json_response({"results": [{"name": "python"}, {"name": "rust"}]}),
+        ):
+            res = await tags_tool.handler(self.ctx, InvokePluginToolHandlerOption(arguments={"prefix": "py"}))
+        self.assertIsNone(res.error)
+        self.assertEqual(res.output, {"tags": ["python"]})
+
+        # save_bookmark duplicate check
+        save_tool = self.mock_api.registered_plugin_tools["save_bookmark"]
+        with patch(
+            "urllib.request.urlopen",
+            return_value=self._mock_json_response({
+                "bookmark": {"id": 5, "url": "https://a.test", "title": "Alpha", "tag_names": ["t1"]}
+            }),
+        ):
+            res = await save_tool.handler(
+                self.ctx,
+                InvokePluginToolHandlerOption(arguments={"url": "https://a.test", "tags": ["t1"]}),
+            )
+        self.assertIsNone(res.error)
+        self.assertFalse(res.output["created_or_updated"])
+
+        # Unconfigured error
+        await self.mock_api.setting_changed_callbacks[0](self.ctx, "api_token", "")
+        err_res = await search_tool.handler(self.ctx, InvokePluginToolHandlerOption(arguments={"query": "x"}))
+        self.assertIsNotNone(err_res.error)
+        self.assertEqual(err_res.error.code, "NOT_CONFIGURED")
 
 
 if __name__ == "__main__":

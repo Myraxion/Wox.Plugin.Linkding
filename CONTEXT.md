@@ -33,7 +33,7 @@ The interaction of pressing Enter on an aggregation entry to populate the launch
 _Avoid_: Drill-down, sub-search, page jump
 
 **Result Identity**:
-A deterministic, namespaced identifier assigned to launcher results (`bookmark:<id>`, `tag:<name>`, etc.) that preserves item identity across query keystrokes and supports stateful launcher interactions.
+A deterministic, namespaced identifier assigned to launcher results (`bookmark:<id>`, `tag:<name>`, etc.) that preserves item identity across query keystrokes and enables persistent restoration for **Bookmark** and **Tag** entries across launcher sessions (such as homepage pinning, result hotkeys, and aliases).
 _Avoid_: Key, hash, temporary UUID, item index
 
 **Toolbar Status**:
@@ -49,5 +49,9 @@ The host-level delay in milliseconds after the user stops typing before the laun
 _Avoid_: Delay, debounce time, search pause, typing lag
 
 **Bookmark Store**:
-The plugin's unified data source for searching bookmarks, listing tags and co-occurring tags, checking duplicate URLs, and saving new bookmarks, combining local synchronized state with remote fallback access.
+The plugin's unified data source for searching **Bookmark** records, listing **Tag** entries and **Co-occurring Tag** counts, checking duplicate URLs, and saving new bookmarks, combining a **Local Index Cache** with remote fallback access.
 _Avoid_: Index manager, cache layer, API client, repository
+
+**Local Index Cache**:
+A rebuildable, machine-local snapshot of synchronized **Bookmark** records and their sync watermark stored outside cloud-synced settings, enabling immediate search after on-demand plugin restarts without caching credentials or favicons.
+_Avoid_: Offline database, settings backup, sync store, disk mirror
