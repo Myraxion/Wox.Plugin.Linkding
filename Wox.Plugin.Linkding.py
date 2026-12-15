@@ -968,7 +968,9 @@ class _BookmarkStore:
     async def _persist_disk_cache(self) -> None:
         if not self._cache_dir:
             return
-        version = self._disk_cache_version
+        with self._disk_cache_lock:
+            self._disk_cache_version += 1
+            version = self._disk_cache_version
         payload = self._build_cache_payload()
         await asyncio.to_thread(self._write_cache_file, payload, version)
 
