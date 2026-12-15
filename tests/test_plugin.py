@@ -4482,7 +4482,7 @@ class TestWox252Features(unittest.IsolatedAsyncioTestCase):
         save_tool = self.mock_api.registered_plugin_tools["save_bookmark"]
 
         with patch("urllib.request.urlopen", side_effect=AssertionError("Should not call API for invalid URL")):
-            for bad_url in ("   ", "not-a-url", "ftp://example.com", "https://"):
+            for bad_url in ("   ", "not-a-url", "ftp://example.com", "https://", "https://:80", "https://[::1", "https://example.com extra"):
                 res = await save_tool.handler(
                     self.ctx,
                     InvokePluginToolHandlerOption(arguments={"url": bad_url}),

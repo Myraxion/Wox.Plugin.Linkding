@@ -2365,13 +2365,22 @@ class LinkdingPlugin(Plugin):
             tags = [t for t in tags if t.lower().startswith(prefix)]
         return InvokePluginToolHandlerResult(output={"tags": tags})
 
+    @staticmethod
+    def _is_valid_http_url(url: str) -> bool:
+        if not url or any(ch.isspace() for ch in url) or not SCHEME_REGEX.match(url):
+            return False
+        try:
+            return bool(urllib.parse.urlsplit(url).hostname)
+        except ValueError:
+            return False
+
     async def _tool_save_bookmark(
         self, ctx: Context, option: InvokePluginToolHandlerOption,
     ) -> InvokePluginToolHandlerResult:
         if err := self._require_configured_error():
             return err
         url = str(option.arguments.get("url") or "").strip()
-        if not SCHEME_REGEX.match(url) or not urllib.parse.urlsplit(url).netloc:
+        if not self._is_valid_http_url(url):
             return InvokePluginToolHandlerResult(
                 error=PluginToolError(
                     code="INVALID_ARGUMENTS",
